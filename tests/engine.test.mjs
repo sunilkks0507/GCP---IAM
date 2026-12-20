@@ -8,14 +8,14 @@ function freshStore() {
   return new IamStore();
 }
 
-// 1. All 10 tickets must initially FAIL (real unresolved tasks!)
+// 1. All 13 tickets must initially FAIL (real unresolved tasks!)
 {
   const store = freshStore();
   for (const t of TICKETS) {
     const res = t.verify(store.state, engine);
     assert.equal(res.passed, false, `Expected ticket ${t.id} to fail initially, but got passed=true`);
   }
-  console.log('✓ All 10 tickets start unresolved');
+  console.log(`✓ All ${TICKETS.length} tickets start unresolved`);
 }
 
 // 2. INC-401: Secret access denied initially, granted via least privilege, rejects Editor
@@ -201,6 +201,65 @@ function freshStore() {
   const orgCmd = executeCommand('gcloud org-policies enable constraints/storage.publicAccessPrevention --org', store);
   assert.ok(orgCmd.output.includes('enforced=true'));
   console.log('✓ gcloud Cloud Shell CLI integration verified');
+}
+
+// 11. VPC-411: VPC Service Controls (DRY_RUN vs ENFORCED, Access Levels, Ingress Rules)
+{
+  const store = freshStore();
+  const blocked = engine.evaluateAccess(store.state, 'serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com', 'storage.objects.get', 'buckets/acme-pci-settlements', {
+    ip: '35.200.14.9',
+    sourceProject: 'projects/prod-analytics-lake'
+  });
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.verdict, 'DENIED_BY_VPC_SC');
+
+  // Dry-run warns without blocking
+  store.setPerimeterMode('perimeter-pci-prod', 'DRY_RUN');
+  assert.equal(store.verifyTicket('VPC-411').passed, false);
+  store.setPerimeterMode('perimeter-pci-prod', 'ENFORCED');
+
+  // Add scoped ingress rule
+  store.addVpcIngressRule('perimeter-pci-prod', {
+    title: 'ETL Read Settlement Bucket',
+    fromIdentity: 'serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com',
+    fromProject: 'projects/prod-analytics-lake',
+    services: ['storage.googleapis.com']
+  });
+  assert.equal(store.verifyTicket('VPC-411').passed, true);
+
+  // Verify gcloud CLI access-context-manager
+  assert.ok(executeCommand('gcloud access-context-manager perimeters list', store).output.includes('perimeter-pci-prod'));
+  assert.ok(executeCommand('gcloud access-context-manager levels list', store).output.includes('corp_trusted_ip'));
+  console.log('✓ VPC-411 VPC Service Controls & DRY_RUN verified');
+}
+
+// 12. PAB-412: Principal Access Boundary overrides even roles/owner!
+{
+  const store = freshStore();
+  store.addAllowBinding('projects/prod-payments-core', 'user:contractor.leo@partner-vendor.io', 'roles/owner');
+  const beforePab = engine.evaluateAccess(store.state, 'user:contractor.leo@partner-vendor.io', 'storage.objects.get', 'buckets/acme-pci-settlements', { ip: '10.20.1.10' });
+  assert.equal(beforePab.allowed, true);
+
+  store.togglePabPolicy('pab-contractors-max-scope');
+  const afterPab = engine.evaluateAccess(store.state, 'user:contractor.leo@partner-vendor.io', 'storage.objects.get', 'buckets/acme-pci-settlements', { ip: '10.20.1.10' });
+  assert.equal(afterPab.allowed, false);
+  assert.equal(afterPab.verdict, 'DENIED_BY_PAB');
+  assert.equal(store.verifyTicket('PAB-412').passed, true);
+
+  assert.ok(executeCommand('gcloud iam principal-access-boundary-policies list', store).output.includes('pab-contractors-max-scope'));
+  console.log('✓ PAB-412 Principal Access Boundary ceiling verified (blocks even roles/owner!)');
+}
+
+// 13. WKF-413: Workforce Identity Federation (Okta SAML MFA hardening & BQ binding)
+{
+  const store = freshStore();
+  store.updateWorkforceCondition('acme-okta-pool', 'okta-saml-prod', "(assertion.attributes.dept == 'Finance' || assertion.attributes.dept == 'Security') && assertion.attributes.mfa_verified == 'true'");
+  const ps = 'principalSet://iam.googleapis.com/locations/global/workforcePools/acme-okta-pool/group/finops-analysts';
+  store.addAllowBinding('projects/prod-analytics-lake', ps, 'roles/bigquery.dataViewer');
+  assert.equal(store.verifyTicket('WKF-413').passed, true);
+
+  assert.ok(executeCommand('gcloud iam workforce-pools list', store).output.includes('acme-okta-pool'));
+  console.log('✓ WKF-413 Workforce Identity Federation SAML MFA verified');
 }
 
 console.log('\nALL IAM SIMULATOR TESTS PASSED ✓');

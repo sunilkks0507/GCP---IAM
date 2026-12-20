@@ -35,7 +35,8 @@ const bundleJs = `(() => {
       evaluateCelCondition, validateCelSyntax, getEffectiveOrgPolicy,
       checkBindingOrgPolicy, evaluateAccess, suggestLeastPrivilegeRole,
       runPolicySimulation, analyzePosture, shortPrincipal,
-      queryPolicyAnalyzer, generateGcloudBindingCmd, generateTerraformBindingHcl
+      queryPolicyAnalyzer, generateGcloudBindingCmd, generateTerraformBindingHcl,
+      evaluateVpcSc, evaluatePab, evaluateWorkforceAssertion
     };
   })();
 
@@ -55,7 +56,7 @@ const bundleJs = `(() => {
       esc, sevChip, NAV_ITEMS, renderActiveTicketBanner, renderHierarchyTree,
       renderTopologySvg, renderOverview, renderIamView, renderServiceAccountsView,
       renderRolesView, renderOrgPoliciesView, renderTroubleshooterView,
-      renderAnalyzerView, renderPamView, renderAuditLogsView
+      renderAnalyzerView, renderPamView, renderAuditLogsView, renderZeroTrustView
     };
   })();
 

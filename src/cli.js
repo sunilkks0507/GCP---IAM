@@ -53,8 +53,12 @@ export function executeCommand(rawInput, store) {
         '  gcloud iam service-accounts keys delete <KEY_ID> --iam-account=<EMAIL>',
         '  gcloud iam roles list [--project=<P>] | describe <ROLE>',
         '  gcloud iam policies list [--attachment-point=<NODE>]',
+        '  gcloud iam principal-access-boundary-policies list | describe <ID>',
+        '  gcloud iam workforce-pools list | describe <POOL>',
+        '  gcloud access-context-manager perimeters list | describe <ID> | update <ID> --mode=ENFORCED|DRY_RUN',
+        '  gcloud access-context-manager levels list',
         '  gcloud org-policies list [--project=<P>] | enable <CONSTRAINT> [--org] | disable <CONSTRAINT> [--org]',
-        '  gcloud policy-troubleshoot iam <RESOURCE> --principal-email=<M> --permission=<PERM>',
+        '  gcloud policy-troubleshoot iam <RESOURCE> --principal-email=<M> --permission=<PERM> [--source-project=<P> --ip=<IP> --device-trusted]',
         '  gcloud asset search-all-iam-policies [--query=<TERM>]',
         '  gcloud logging read [FILTER] [--limit=N]',
         '  clear | whoami | help'
@@ -223,12 +227,17 @@ export function executeCommand(rawInput, store) {
     }
   }
 
-  // gcloud policy-troubleshoot iam <resource> --principal-email= --permission=
+  // gcloud policy-troubleshoot iam <resource> --principal-email= --permission= [--source-project= --ip= --device-trusted]
   if (g1 === 'policy-troubleshoot' && g2 === 'iam' && g3) {
     const principal = getFlag(args, '--principal-email') || getFlag(args, '--member');
     const perm = getFlag(args, '--permission');
     if (!principal || !perm) return { output: 'ERROR: --principal-email and --permission are required.', error: true };
-    const trace = engine.evaluateAccess(s, principal, perm, g3, {});
+    const ctx = {
+      sourceProject: getFlag(args, '--source-project') || '',
+      ip: getFlag(args, '--ip') || '10.20.1.10',
+      deviceTrusted: args.includes('--device-trusted')
+    };
+    const trace = engine.evaluateAccess(s, principal, perm, g3, ctx);
     const lines = [
       `access: ${trace.allowed ? 'GRANTED' : 'NOT_GRANTED'} (${trace.verdict})`,
       `summary: ${trace.summary}`,
@@ -237,6 +246,55 @@ export function executeCommand(rawInput, store) {
     for (const st of trace.steps) lines.push(`  [${st.status}] ${st.stage}: ${st.detail}`);
     if (trace.remediation) lines.push(`hint: ${trace.remediation}`);
     return { output: lines.join('\n') };
+  }
+
+  // gcloud access-context-manager (VPC Service Controls)
+  if (g1 === 'access-context-manager') {
+    if (g2 === 'perimeters') {
+      if (g3 === 'list') {
+        return {
+          output: `PERIMETER              MODE      PROJECTS                    INGRESS_RULES\n` +
+            s.vpcPerimeters.map(p => `${p.id.padEnd(22)} ${p.enforceMode.padEnd(9)} ${p.projects.map(x => x.replace('projects/', '')).join(',').padEnd(27)} ${p.ingressPolicies.length}`).join('\n')
+        };
+      }
+      if (g3 === 'describe' && args[4]) {
+        const p = s.vpcPerimeters.find(x => x.id === args[4]);
+        if (!p) return { output: `ERROR: perimeter [${args[4]}] not found.`, error: true };
+        return { output: JSON.stringify(p, null, 2) };
+      }
+      if (g3 === 'update' && args[4]) {
+        const mode = getFlag(args, '--mode');
+        if (!mode) return { output: 'ERROR: specify --mode=ENFORCED or --mode=DRY_RUN', error: true };
+        const res = store.setPerimeterMode(args[4], mode);
+        return res.ok ? { output: `Updated perimeter [${args[4]}] mode=${mode}.` } : { output: `ERROR: ${res.error}`, error: true };
+      }
+    }
+    if (g2 === 'levels' && g3 === 'list') {
+      return { output: s.accessLevels.map(a => `${a.id.padEnd(22)} ${a.displayName}`).join('\n') };
+    }
+  }
+
+  // gcloud iam principal-access-boundary-policies / workforce-pools
+  if (g1 === 'iam' && g2 === 'principal-access-boundary-policies') {
+    if (g3 === 'list') {
+      return {
+        output: `POLICY_ID                  ENABLED  ALLOWED_RESOURCES\n` +
+          s.pabPolicies.map(p => `${p.id.padEnd(26)} ${String(p.enabled).padEnd(8)} ${p.allowedResources.join(', ')}`).join('\n')
+      };
+    }
+    if (g3 === 'describe' && args[4]) {
+      const p = s.pabPolicies.find(x => x.id === args[4]);
+      return p ? { output: JSON.stringify(p, null, 2) } : { output: `ERROR: PAB policy [${args[4]}] not found.`, error: true };
+    }
+  }
+  if (g1 === 'iam' && g2 === 'workforce-pools') {
+    if (g3 === 'list') {
+      return { output: s.workforcePools.map(p => `${p.id.padEnd(20)} ${p.parent.padEnd(28)} ${p.providers.length} provider(s)`).join('\n') };
+    }
+    if (g3 === 'describe' && args[4]) {
+      const p = s.workforcePools.find(x => x.id === args[4]);
+      return p ? { output: JSON.stringify(p, null, 2) } : { output: `ERROR: workforce pool [${args[4]}] not found.`, error: true };
+    }
   }
 
   // gcloud asset search-all-iam-policies

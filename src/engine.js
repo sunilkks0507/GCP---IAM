@@ -402,8 +402,73 @@ export function evaluateAccess(state, rawPrincipal, rawPermission, resourceId, c
     detail: 'No blocking preventive Organization Policy constraint triggered for this request.'
   });
 
-  // 2. IAM Deny Policies (v2) — Deny ALWAYS overrides Allow!
+  // 1b. VPC Service Controls (Perimeter & Access Levels)
   const ancestorIds = new Set(ancestors.map(a => a.id));
+  const targetService = evalCtx.resourceService;
+  const sourceProject = ctx.sourceProject || '';
+  const deviceTrusted = !!ctx.deviceTrusted;
+  const vpcCheck = evaluateVpcSc(state, {
+    principal,
+    effectiveIdentities,
+    ancestorIds,
+    targetService,
+    originIp: evalCtx.ip,
+    sourceProject,
+    deviceTrusted
+  });
+  if (vpcCheck.verdict === 'BLOCKED') {
+    steps.push({
+      stage: `VPC Service Controls (${vpcCheck.perimeterId})`,
+      status: 'DENY',
+      detail: `${vpcCheck.message} [vpcServiceControlsUniqueIdentifier: ${vpcCheck.uid}]`
+    });
+    return {
+      allowed: false,
+      verdict: 'DENIED_BY_VPC_SC',
+      perimeterId: vpcCheck.perimeterId,
+      principal,
+      permission,
+      resourceId,
+      summary: `Blocked by VPC-SC perimeter "${vpcCheck.perimeterId}" (${targetService}).`,
+      remediation: `Add a scoped Ingress Rule on ${vpcCheck.perimeterId} for ${principal} (fromProject: ${sourceProject || 'external'}) or satisfy Access Level (${vpcCheck.requiredAccessLevels.join(', ')}).`,
+      steps
+    };
+  }
+  steps.push({
+    stage: 'VPC Service Controls',
+    status: vpcCheck.verdict === 'DRY_RUN_DENY' ? 'COND_FALSE' : 'PASS',
+    detail: vpcCheck.message
+  });
+
+  // 1c. Principal Access Boundary (PAB v3) Resource Ceiling
+  const pabCheck = evaluatePab(state, effectiveIdentities, ancestorIds);
+  if (!pabCheck.allowed) {
+    steps.push({
+      stage: `Principal Access Boundary (${pabCheck.policyId})`,
+      status: 'DENY',
+      detail: pabCheck.message
+    });
+    return {
+      allowed: false,
+      verdict: 'DENIED_BY_PAB',
+      pabPolicyId: pabCheck.policyId,
+      principal,
+      permission,
+      resourceId,
+      summary: `Blocked by Principal Access Boundary "${pabCheck.policyId}" (even if Allow role exists!).`,
+      remediation: `PAB defines the maximum resources this identity can ever access. Update ${pabCheck.policyId} only if business-justified.`,
+      steps
+    };
+  }
+  if (pabCheck.matchedPolicies.length > 0) {
+    steps.push({
+      stage: 'Principal Access Boundary (PAB)',
+      status: 'PASS',
+      detail: pabCheck.message
+    });
+  }
+
+  // 2. IAM Deny Policies (v2) — Deny ALWAYS overrides Allow!
   for (const dp of state.denyPolicies) {
     if (!ancestorIds.has(dp.attachedTo)) continue;
     for (const rule of dp.rules) {
@@ -864,4 +929,174 @@ export function generateTerraformBindingHcl(resourceId, member, role, condition 
   }
   hcl += `}`;
   return hcl;
+}
+
+// --- VPC Service Controls Evaluation ---
+export function evaluateVpcSc(state, { principal, effectiveIdentities, ancestorIds, targetService, originIp = '10.20.1.10', sourceProject = '', deviceTrusted = false }) {
+  const perimeters = state.vpcPerimeters || [];
+  const targetPerim = perimeters.find(p => p.projects.some(pid => ancestorIds.has(pid)));
+  if (!targetPerim) {
+    return { verdict: 'ALLOW', perimeterId: null, message: 'Target project is outside any VPC-SC service perimeter.' };
+  }
+  if (!targetPerim.restrictedServices.includes(targetService)) {
+    return { verdict: 'ALLOW', perimeterId: targetPerim.id, message: `Service ${targetService} is not restricted inside ${targetPerim.id}.` };
+  }
+
+  // Same-perimeter call allowed
+  if (sourceProject && targetPerim.projects.includes(sourceProject)) {
+    return { verdict: 'ALLOW', perimeterId: targetPerim.id, message: `Intra-perimeter call allowed within ${targetPerim.id} (from ${sourceProject}).` };
+  }
+
+  // Access Levels check (Access Context Manager)
+  const accessLevels = state.accessLevels || [];
+  for (const alId of (targetPerim.accessLevels || [])) {
+    const al = accessLevels.find(a => a.id === alId);
+    if (!al) continue;
+    const ipOk = !al.ipPrefixes?.length || al.ipPrefixes.some(pref => originIp.startsWith(pref));
+    const devOk = !al.requireDeviceTrusted || deviceTrusted;
+    if (ipOk && devOk) {
+      return { verdict: 'ALLOW', perimeterId: targetPerim.id, message: `Satisfied Access Level "${al.id}" (origin.ip=${originIp}${deviceTrusted ? ', managed device' : ''}) for ${targetPerim.id}.` };
+    }
+  }
+
+  // Ingress Policies check
+  for (const rule of (targetPerim.ingressPolicies || [])) {
+    const idOk = rule.fromIdentity === 'allIdentities' ||
+      effectiveIdentities?.has(normalizePrincipal(rule.fromIdentity)) ||
+      normalizePrincipal(rule.fromIdentity) === normalizePrincipal(principal);
+    const projOk = !rule.fromProject || rule.fromProject === '*' || rule.fromProject === sourceProject;
+    const svcOk = !rule.services?.length || rule.services.includes('*') || rule.services.includes(targetService);
+    if (idOk && projOk && svcOk) {
+      return { verdict: 'ALLOW', perimeterId: targetPerim.id, message: `Allowed by Ingress Rule "${rule.title || rule.id}" on ${targetPerim.id}.` };
+    }
+  }
+
+  const uid = `vpc-${Math.abs(hashStr(targetPerim.id + principal + targetService)).toString(16).slice(0, 8)}`;
+  const msg = `Request to ${targetService} violates VPC-SC perimeter "${targetPerim.id}" (source=${sourceProject || 'external'}, ip=${originIp}).`;
+  if (targetPerim.enforceMode === 'DRY_RUN') {
+    return {
+      verdict: 'DRY_RUN_DENY',
+      perimeterId: targetPerim.id,
+      uid,
+      requiredAccessLevels: targetPerim.accessLevels || [],
+      message: `[DRY_RUN WOULD DENY] ${msg}`
+    };
+  }
+  return {
+    verdict: 'BLOCKED',
+    perimeterId: targetPerim.id,
+    uid,
+    requiredAccessLevels: targetPerim.accessLevels || [],
+    message: msg
+  };
+}
+
+function hashStr(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h;
+}
+
+// --- Principal Access Boundary (PAB v3) Evaluation ---
+export function evaluatePab(state, effectiveIdentities, ancestorIds) {
+  const policies = state.pabPolicies || [];
+  const matchedPolicies = [];
+  for (const pol of policies) {
+    if (!pol.enabled) continue;
+    const applies = (pol.principalBindings || []).some(pb => effectiveIdentities.has(normalizePrincipal(pb)));
+    if (!applies) continue;
+    matchedPolicies.push(pol.id);
+    const inAllowed = (pol.allowedResources || []).some(ar => ancestorIds.has(ar));
+    if (!inAllowed) {
+      return {
+        allowed: false,
+        policyId: pol.id,
+        matchedPolicies,
+        message: `Hard ceiling enforced by PAB "${pol.id}": identity may only access [${pol.allowedResources.join(', ')}].`
+      };
+    }
+  }
+  return {
+    allowed: true,
+    policyId: null,
+    matchedPolicies,
+    message: matchedPolicies.length
+      ? `Target resource lies within active PAB ceiling(s): ${matchedPolicies.join(', ')}.`
+      : 'No active PAB ceiling binds this principal.'
+  };
+}
+
+// --- Workforce Identity Federation SAML Assertion Evaluator (safe parser) ---
+export function evaluateWorkforceAssertion(provider, assertion) {
+  const expr = (provider?.attributeCondition || '').trim();
+  if (!expr) {
+    return {
+      allowed: true,
+      mappedSubject: assertion.subject,
+      mappedGroups: assertion.attributes?.groups || [],
+      clauses: ['No attributeCondition configured (accepts all IdP assertions!)']
+    };
+  }
+  const attrs = assertion.attributes || {};
+  const clauses = [];
+
+  function evalAtom(raw) {
+    let a = raw.trim();
+    while (a.startsWith('(') && a.endsWith(')')) a = a.slice(1, -1).trim();
+    const m = a.match(/^assertion\.attributes\.([a-zA-Z0-9_]+)\s*(==|!=)\s*['"]([^'"]*)['"]$/);
+    if (m) {
+      const actual = String(attrs[m[1]] ?? '');
+      const res = m[2] === '==' ? actual === m[3] : actual !== m[3];
+      clauses.push(`${m[1]} ("${actual}") ${m[2]} "${m[3]}" -> ${res ? 'TRUE' : 'FALSE'}`);
+      return res;
+    }
+    clauses.push(`Unsupported assertion clause "${a}" -> FALSE`);
+    return false;
+  }
+
+  function splitOp(s, op) {
+    const out = [];
+    let d = 0, q = null, st = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if ((ch === '"' || ch === "'") && s[i - 1] !== '\\') q = q === ch ? null : (q || ch);
+      else if (!q) {
+        if (ch === '(') d++;
+        else if (ch === ')') d--;
+        else if (d === 0 && s.slice(i, i + op.length) === op) {
+          out.push(s.slice(st, i));
+          i += op.length - 1;
+          st = i + 1;
+        }
+      }
+    }
+    out.push(s.slice(st));
+    return out;
+  }
+
+  function evalOr(s) {
+    let t = s.trim();
+    while (t.startsWith('(') && t.endsWith(')')) t = t.slice(1, -1).trim();
+    const parts = splitOp(t, '||');
+    if (parts.length > 1) return parts.some(p => evalAnd(p));
+    return evalAnd(t);
+  }
+  function evalAnd(s) {
+    let t = s.trim();
+    while (t.startsWith('(') && t.endsWith(')')) t = t.slice(1, -1).trim();
+    const parts = splitOp(t, '&&');
+    if (parts.length > 1) return parts.every(p => evalOr(p));
+    return evalAtom(t);
+  }
+
+  const allowed = evalOr(expr);
+  return {
+    allowed,
+    mappedSubject: assertion.subject,
+    mappedGroups: attrs.groups || [],
+    clauses
+  };
 }

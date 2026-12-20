@@ -1110,6 +1110,147 @@ export function createInitialState() {
       }
     ],
 
+    // Access Context Manager: Access Levels for VPC Service Controls
+    accessLevels: [
+      {
+        id: 'corp_trusted_ip',
+        displayName: 'Corporate VPN IP Subnetworks',
+        description: 'Matches traffic originating from Acme corporate office or VPN (10.20.0.0/16).',
+        ipPrefixes: ['10.20.'],
+        requireDeviceTrusted: false
+      },
+      {
+        id: 'managed_device_os',
+        displayName: 'Corp-Managed Endpoint',
+        description: 'Requires endpoint verification signal (Chrome Enterprise / BeyondCorp).',
+        ipPrefixes: [],
+        requireDeviceTrusted: true
+      }
+    ],
+
+    // VPC Service Controls Perimeters
+    vpcPerimeters: [
+      {
+        id: 'perimeter-pci-prod',
+        displayName: 'PCI Production Perimeter',
+        enforceMode: 'ENFORCED',
+        projects: ['projects/prod-payments-core'],
+        restrictedServices: [
+          'storage.googleapis.com',
+          'secretmanager.googleapis.com',
+          'bigquery.googleapis.com',
+          'cloudkms.googleapis.com'
+        ],
+        accessLevels: ['corp_trusted_ip'],
+        ingressPolicies: [],
+        egressPolicies: [],
+        description: 'Protects PCI card settlement buckets and live secrets from data exfiltration.'
+      },
+      {
+        id: 'perimeter-data-prod',
+        displayName: 'Analytics Lakehouse Perimeter',
+        enforceMode: 'ENFORCED',
+        projects: ['projects/prod-analytics-lake'],
+        restrictedServices: [
+          'storage.googleapis.com',
+          'bigquery.googleapis.com'
+        ],
+        accessLevels: ['corp_trusted_ip'],
+        ingressPolicies: [],
+        egressPolicies: [],
+        description: 'Isolates BigQuery lakehouse and raw ingestion storage buckets.'
+      },
+      {
+        id: 'perimeter-sec-core',
+        displayName: 'Security Core KMS Perimeter',
+        enforceMode: 'ENFORCED',
+        projects: ['projects/shared-security-hub'],
+        restrictedServices: [
+          'cloudkms.googleapis.com',
+          'storage.googleapis.com'
+        ],
+        accessLevels: ['corp_trusted_ip'],
+        ingressPolicies: [
+          {
+            id: 'ing-checkout-kms',
+            title: 'Allow Checkout SA CMEK Access',
+            fromIdentity: 'serviceAccount:sa-checkout-runtime@prod-payments-core.iam.gserviceaccount.com',
+            fromProject: 'projects/prod-payments-core',
+            services: ['cloudkms.googleapis.com']
+          }
+        ],
+        egressPolicies: [],
+        description: 'Central CMEK & immutable audit sink boundary.'
+      }
+    ],
+
+    // Principal Access Boundary (PAB v3) Policies
+    pabPolicies: [
+      {
+        id: 'pab-contractors-max-scope',
+        displayName: 'External Contractor Resource Ceiling',
+        enabled: false,
+        principalBindings: ['user:contractor.leo@partner-vendor.io'],
+        allowedResources: ['projects/prod-analytics-lake'],
+        description: 'Hard ceiling ensuring external contractors can ONLY ever access approved analytics resources, even if accidentally granted Owner on PCI projects.'
+      },
+      {
+        id: 'pab-ci-nonprod-only',
+        displayName: 'CI Deployer Non-Prod Guardrail',
+        enabled: true,
+        principalBindings: ['serviceAccount:sa-ci-deployer@dev-app-sandbox.iam.gserviceaccount.com'],
+        allowedResources: ['folders/1002', 'projects/dev-app-sandbox', 'projects/staging-api-platform'],
+        description: 'Prevents sandbox CI/CD identity from touching Production regardless of Allow bindings.'
+      }
+    ],
+
+    // Workforce Identity Federation (Human SSO via SAML 2.0 / Okta)
+    workforcePools: [
+      {
+        id: 'acme-okta-pool',
+        displayName: 'Acme Okta Enterprise Workforce Pool',
+        parent: 'organizations/901234567890',
+        disabled: false,
+        description: 'Federates employees & FinOps analysts via Okta SAML 2.0 without Google Workspace licenses.',
+        providers: [
+          {
+            id: 'okta-saml-prod',
+            displayName: 'Okta SAML 2.0 (Prod)',
+            type: 'SAML',
+            idpEntityId: 'http://www.okta.com/exk9acme12345',
+            acsUrl: 'https://auth.cloud.google/signin-callback/locations/global/workforcePools/acme-okta-pool/providers/okta-saml-prod',
+            attributeMapping: {
+              'google.subject': 'assertion.subject',
+              'google.groups': 'assertion.attributes.groups',
+              'attribute.department': 'assertion.attributes.dept',
+              'attribute.mfa_verified': 'assertion.attributes.mfa_verified'
+            },
+            attributeCondition: "assertion.attributes.dept == 'Finance' || assertion.attributes.dept == 'Security'"
+          }
+        ],
+        sampleAssertions: [
+          {
+            id: 'sara-no-mfa',
+            label: 'Sara Nair (FinOps, MFA OFF)',
+            subject: 'sara.nair@acme-corp.okta',
+            attributes: { dept: 'Finance', groups: ['finops-analysts'], mfa_verified: 'false' }
+          },
+          {
+            id: 'sara-with-mfa',
+            label: 'Sara Nair (FinOps, MFA ON)',
+            subject: 'sara.nair@acme-corp.okta',
+            attributes: { dept: 'Finance', groups: ['finops-analysts'], mfa_verified: 'true' }
+          },
+          {
+            id: 'rohan-marketing',
+            label: 'Rohan Rao (Marketing, MFA ON)',
+            subject: 'rohan.rao@acme-corp.okta',
+            attributes: { dept: 'Marketing', groups: ['marketing-ops'], mfa_verified: 'true' }
+          }
+        ]
+      }
+    ],
+
     // Cached simulation replay results
     lastSimulation: null
   };
@@ -1419,6 +1560,120 @@ export const TICKETS = [
           ? 'Zero-downtime downgrade complete! group:payments-devs moved from storage.admin to storage.objectViewer.'
           : hasAdmin ? 'group:payments-devs still holds roles/storage.admin on prod-payments-core.'
             : 'Make sure to replace with roles/storage.objectViewer so active reads keep working!'
+      };
+    }
+  },
+  {
+    id: 'VPC-411',
+    severity: 'P1',
+    xp: 250,
+    category: 'VPC Service Controls',
+    targetTab: 'zeroTrust',
+    targetNode: 'projects/prod-payments-core',
+    title: 'Fix cross-perimeter VPC-SC exfiltration block',
+    brief: 'sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com (calling from projects/prod-analytics-lake, IP 35.200.14.9) is blocked by perimeter-pci-prod accessing storage.googleapis.com. Add a scoped Ingress Rule allowing only that SA from prod-analytics-lake for storage.googleapis.com — keep perimeter-pci-prod ENFORCED!',
+    hints: [
+      'Open Zero-Trust (VPC-SC & PAB) → VPC-SC Perimeters.',
+      'On perimeter-pci-prod, click + Add Ingress Rule.',
+      'Set From Identity: serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com, From Project: projects/prod-analytics-lake, Service: storage.googleapis.com.'
+    ],
+    verify(state, engine) {
+      const p = state.vpcPerimeters.find(x => x.id === 'perimeter-pci-prod');
+      if (!p || p.enforceMode !== 'ENFORCED') {
+        return { passed: false, message: 'Keep perimeter-pci-prod in ENFORCED mode (do not weaken to DRY_RUN).' };
+      }
+      const etl = engine.evaluateVpcSc(state, {
+        principal: 'serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com',
+        effectiveIdentities: engine.expandPrincipalIdentities(state, 'serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com'),
+        ancestorIds: new Set(['organizations/901234567890', 'folders/1001', 'projects/prod-payments-core', 'buckets/acme-pci-settlements']),
+        targetService: 'storage.googleapis.com',
+        originIp: '35.200.14.9',
+        sourceProject: 'projects/prod-analytics-lake',
+        deviceTrusted: false
+      });
+      const rogue = engine.evaluateVpcSc(state, {
+        principal: 'user:david.kim@acme-global.internal',
+        effectiveIdentities: engine.expandPrincipalIdentities(state, 'user:david.kim@acme-global.internal'),
+        ancestorIds: new Set(['organizations/901234567890', 'folders/1001', 'projects/prod-payments-core', 'buckets/acme-pci-settlements']),
+        targetService: 'storage.googleapis.com',
+        originIp: '203.0.113.99',
+        sourceProject: 'projects/dev-app-sandbox',
+        deviceTrusted: false
+      });
+      const ok = etl.verdict === 'ALLOW' && rogue.verdict === 'BLOCKED';
+      return {
+        passed: ok,
+        message: ok
+          ? 'Clean perimeter ingress! sa-etl-pipeline crosses cleanly from prod-analytics-lake while unauthorized traffic stays blocked.'
+          : etl.verdict !== 'ALLOW'
+            ? `sa-etl-pipeline is still blocked: ${etl.message}`
+            : 'Ingress rule is too broad — unauthorized user from dev-app-sandbox was also allowed!'
+      };
+    }
+  },
+  {
+    id: 'PAB-412',
+    severity: 'P2',
+    xp: 225,
+    category: 'Principal Access Boundary',
+    targetTab: 'zeroTrust',
+    targetNode: 'organizations/901234567890',
+    title: 'Enforce PAB ceiling on external contractor',
+    brief: 'Even with conditional IAM grants, external contractor user:contractor.leo@partner-vendor.io has no Principal Access Boundary preventing accidental access to PCI projects. Enable pab-contractors-max-scope scoped strictly to prod-analytics-lake (and NOT prod-payments-core).',
+    hints: [
+      'Open Zero-Trust (VPC-SC & PAB) → Principal Access Boundary tab.',
+      'Enable pab-contractors-max-scope (confirm Allowed Resources includes projects/prod-analytics-lake and NOT prod-payments-core).'
+    ],
+    verify(state, engine) {
+      const leoIds = engine.expandPrincipalIdentities(state, 'user:contractor.leo@partner-vendor.io');
+      const allowLake = engine.evaluatePab(state, leoIds, new Set(['organizations/901234567890', 'folders/1001', 'projects/prod-analytics-lake', 'buckets/acme-datalake-raw']));
+      const blockPci = engine.evaluatePab(state, leoIds, new Set(['organizations/901234567890', 'folders/1001', 'projects/prod-payments-core', 'buckets/acme-pci-settlements']));
+      const ok = allowLake.matchedPolicies.length > 0 && allowLake.allowed && !blockPci.allowed;
+      return {
+        passed: ok,
+        message: ok
+          ? 'Hard ceiling enforced! Even if granted Owner on prod-payments-core, Leo is blocked by PAB while analytics remains reachable.'
+          : allowLake.matchedPolicies.length === 0
+            ? 'Enable pab-contractors-max-scope (or create an active PAB policy binding user:contractor.leo@partner-vendor.io).'
+            : !allowLake.allowed
+              ? 'PAB accidentally blocked prod-analytics-lake! Keep projects/prod-analytics-lake in allowedResources.'
+              : 'PAB still allows access to prod-payments-core! Remove prod-payments-core / org root from allowedResources.'
+      };
+    }
+  },
+  {
+    id: 'WKF-413',
+    severity: 'P2',
+    xp: 250,
+    category: 'Workforce Federation',
+    targetTab: 'serviceAccounts',
+    targetNode: 'projects/prod-analytics-lake',
+    title: 'Harden Okta SAML MFA & onboard FinOps group',
+    brief: 'Okta workforce pool acme-okta-pool currently allows SAML logins without enforcing MFA! Update okta-saml-prod attributeCondition to require assertion.attributes.mfa_verified == "true", and grant roles/bigquery.dataViewer on prod-analytics-lake to principalSet://iam.googleapis.com/locations/global/workforcePools/acme-okta-pool/group/finops-analysts.',
+    hints: [
+      'Service Accounts & WIF → Workforce Federation (Okta) tab → Edit okta-saml-prod Condition.',
+      'Add && assertion.attributes.mfa_verified == "true" (or single quotes) and verify with the SAML Assertion Tester!',
+      'Click Grant FinOps BQ Access (or bind roles/bigquery.dataViewer on projects/prod-analytics-lake).'
+    ],
+    verify(state, engine) {
+      const pool = state.workforcePools.find(p => p.id === 'acme-okta-pool');
+      const prov = pool?.providers?.find(p => p.id === 'okta-saml-prod');
+      if (!prov) return { passed: false, message: 'Provider okta-saml-prod not found.' };
+      const noMfa = engine.evaluateWorkforceAssertion(prov, { subject: 'sara.nair@acme-corp.okta', attributes: { dept: 'Finance', groups: ['finops-analysts'], mfa_verified: 'false' } });
+      const withMfa = engine.evaluateWorkforceAssertion(prov, { subject: 'sara.nair@acme-corp.okta', attributes: { dept: 'Finance', groups: ['finops-analysts'], mfa_verified: 'true' } });
+      const ps = 'principalSet://iam.googleapis.com/locations/global/workforcePools/acme-okta-pool/group/finops-analysts';
+      const bound = (state.allowPolicies['projects/prod-analytics-lake']?.bindings || [])
+        .some(b => b.role === 'roles/bigquery.dataViewer' && b.members.includes(ps));
+      const ok = !noMfa.allowed && withMfa.allowed && bound;
+      return {
+        passed: ok,
+        message: ok
+          ? 'Enterprise SSO hardened! Unverified MFA assertions rejected and FinOps analysts granted least-privilege BigQuery read.'
+          : noMfa.allowed
+            ? 'okta-saml-prod still allows SAML login with mfa_verified == "false"! Require MFA in attributeCondition.'
+            : !withMfa.allowed
+              ? 'Valid Finance analyst with mfa_verified == "true" was rejected — check attributeCondition syntax!'
+              : 'Bind roles/bigquery.dataViewer on projects/prod-analytics-lake to the finops-analysts workforce principalSet.'
       };
     }
   }

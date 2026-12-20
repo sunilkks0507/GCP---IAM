@@ -28,6 +28,7 @@ export const NAV_ITEMS = [
   { id: 'serviceAccounts', label: 'Service Accounts & WIF', icon: 'M16 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2M8.5 11a4 4 0 100-8 4 4 0 000 8zM20 8v6M23 11h-6' },
   { id: 'roles', label: 'Roles & Custom Studio', icon: 'M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z' },
   { id: 'orgPolicies', label: 'Organization Policies', icon: 'M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1' },
+  { id: 'zeroTrust', label: 'Zero-Trust & VPC-SC', icon: 'M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z' },
   { id: 'troubleshooter', label: 'Troubleshooter & Sim', icon: 'M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z' },
   { id: 'analyzer', label: 'Policy Analyzer', icon: 'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z' },
   { id: 'pam', label: 'Privileged Access (PAM)', icon: 'M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z' },
@@ -469,7 +470,8 @@ export function renderServiceAccountsView(state, ui) {
 
     <div class="tabs">
       <button class="tab-btn ${sub === 'accounts' ? 'active' : ''}" data-action="sa-subtab" data-val="accounts">Service Accounts (${state.serviceAccounts.length})</button>
-      <button class="tab-btn ${sub === 'wif' ? 'active' : ''}" data-action="sa-subtab" data-val="wif">Workload Identity Pools (${state.wifPools.length})</button>
+      <button class="tab-btn ${sub === 'wif' ? 'active' : ''}" data-action="sa-subtab" data-val="wif">Workload Identity (${state.wifPools.length})</button>
+      <button class="tab-btn ${sub === 'workforce' ? 'active' : ''}" data-action="sa-subtab" data-val="workforce">Workforce Federation — Okta (${(state.workforcePools || []).length})</button>
     </div>
 
     ${sub === 'accounts' ? `
@@ -537,7 +539,7 @@ export function renderServiceAccountsView(state, ui) {
           `;
         }).join('')}
       </div>
-    ` : `
+    ` : sub === 'wif' ? `
       <div class="alert alert-info">Workload Identity Federation replaces downloadable JSON keys with short-lived OIDC / AWS token exchanges using IAM <code>principalSet://</code> bindings.</div>
       ${state.wifPools.map(pool => `
         <div class="card" style="margin-bottom:12px">
@@ -551,18 +553,73 @@ export function renderServiceAccountsView(state, ui) {
           <div class="card-body">
             ${pool.providers.map(pr => `
               <div style="padding:10px;border:1px solid var(--bd);border-radius:6px;background:var(--bg-elevated)">
-                <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+                <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
                   <span class="chip chip-blue">${esc(pr.type)}</span>
                   <strong>${esc(pr.id)}</strong>
                   <span class="mono" style="font-size:11.5px;color:var(--fg-muted)">${esc(pr.issuerUri || `AWS Account ${pr.accountId}`)}</span>
                 </div>
                 <div style="font-size:12px;margin-bottom:4px"><strong>Attribute Condition:</strong> <code style="color:var(--primary)">${esc(pr.attributeCondition)}</code></div>
-                <div style="font-size:12px"><strong>PrincipalSet Template:</strong> <code class="mono" style="font-size:11px">principalSet://iam.googleapis.com/projects/${esc(pool.projectNumber)}/locations/global/workloadIdentityPools/${esc(pool.id)}/attribute.repository/acme/checkout-api</code></div>
+                <div style="font-size:12px;overflow-wrap:anywhere"><strong>PrincipalSet Template:</strong> <code class="mono" style="font-size:11px">principalSet://iam.googleapis.com/projects/${esc(pool.projectNumber)}/locations/global/workloadIdentityPools/${esc(pool.id)}/attribute.repository/acme/checkout-api</code></div>
               </div>
             `).join('')}
           </div>
         </div>
       `).join('')}
+    ` : `
+      <div class="alert alert-info">Workforce Identity Federation connects human identities from external IdPs (Okta / Entra ID / Ping via SAML 2.0 or OIDC) directly into Google Cloud IAM without creating Google Workspace accounts.</div>
+      ${(state.workforcePools || []).map(pool => {
+        const prov = pool.providers[0];
+        const testResults = (pool.sampleAssertions || []).map(a => ({
+          ...a,
+          eval: engine.evaluateWorkforceAssertion(prov, a)
+        }));
+        const hasMfaCheck = (prov.attributeCondition || '').includes('mfa_verified');
+        return `
+          <div class="card" style="margin-bottom:14px">
+            <div class="card-header">
+              <div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <h3 class="card-title">${esc(pool.displayName)}</h3>
+                  <span class="mono chip chip-neutral">${esc(pool.id)}</span>
+                  ${hasMfaCheck ? '<span class="chip chip-green">MFA ENFORCED</span>' : '<span class="chip chip-red">MFA NOT ENFORCED</span>'}
+                </div>
+                <div style="font-size:12px;color:var(--fg-muted)">Scope: <span class="mono">${esc(pool.parent)}</span> · ${esc(pool.description)}</div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn btn-sm" data-action="edit-workforce-cond" data-pool="${esc(pool.id)}" data-provider="${esc(prov.id)}">Edit Condition</button>
+                <button class="btn btn-sm btn-primary" data-action="bind-workforce-quick" data-pool="${esc(pool.id)}">Grant FinOps BQ Access</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div style="padding:10px;border:1px solid var(--bd);border-radius:6px;background:var(--bg-elevated);margin-bottom:12px">
+                <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
+                  <span class="chip chip-blue">SAML 2.0</span>
+                  <strong>${esc(prov.displayName)}</strong>
+                  <span class="mono" style="font-size:11px;color:var(--fg-muted)">${esc(prov.idpEntityId)}</span>
+                </div>
+                <div style="font-size:12px;margin-bottom:6px"><strong>Attribute Condition:</strong> <code style="color:var(--primary)">${esc(prov.attributeCondition || '(empty — accepts all logins!)')}</code></div>
+                <div style="font-size:11.5px;color:var(--fg-secondary);overflow-wrap:anywhere"><strong>Group PrincipalSet:</strong> <code class="mono">principalSet://iam.googleapis.com/locations/global/workforcePools/${esc(pool.id)}/group/finops-analysts</code></div>
+              </div>
+              <h4 style="margin:0 0 8px;font-size:12.5px">Live SAML Assertion Simulator</h4>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>Simulated Login</th><th>Attributes</th><th>Result</th><th>Evaluation Trace</th></tr></thead>
+                  <tbody>
+                    ${testResults.map(r => `
+                      <tr>
+                        <td><strong>${esc(r.label)}</strong><div class="mono" style="font-size:11px;color:var(--fg-muted)">${esc(r.subject)}</div></td>
+                        <td class="mono" style="font-size:11px">dept=${esc(r.attributes.dept)}, mfa=${esc(r.attributes.mfa_verified)}, groups=[${esc(r.attributes.groups.join(','))}]</td>
+                        <td>${r.eval.allowed ? '<span class="chip chip-green">ALLOW SSO</span>' : '<span class="chip chip-red">REJECTED</span>'}</td>
+                        <td style="font-size:11.5px;color:var(--fg-secondary)">${esc(r.eval.clauses.join(' · '))}</td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('')}
     `}
   `;
 }
@@ -739,12 +796,27 @@ export function renderTroubleshooterView(state, ui) {
               <label>Override Resource Full Name (optional prefix test)</label>
               <input class="input mono" id="ts-resname" placeholder="e.g. //storage.googleapis.com/.../partner-ro/a.csv" value="${esc(ts.resourceName)}" />
             </div>
+            <div class="form-group">
+              <label>Source Project (VPC-SC cross-perimeter test)</label>
+              <select class="select mono" id="ts-source-proj">
+                <option value="" ${!ts.sourceProject ? 'selected' : ''}>External / Unspecified</option>
+                ${state.resources.filter(r => r.type === 'project').map(p => `<option value="${esc(p.id)}" ${ts.sourceProject === p.id ? 'selected' : ''}>${esc(p.id)}</option>`).join('')}
+              </select>
+            </div>
+            <div class="form-group" style="justify-content:flex-end">
+              <label class="switch-row" style="padding:8px 0">
+                <input type="checkbox" id="ts-device-trusted" ${ts.deviceTrusted ? 'checked' : ''} />
+                Corp-managed endpoint (BeyondCorp)
+              </label>
+            </div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button class="btn btn-primary" data-action="run-troubleshoot">Run Troubleshooter</button>
-            <button class="btn btn-sm" data-action="ts-preset" data-preset="inc401">Preset: INC-401 (403 Secret)</button>
-            <button class="btn btn-sm" data-action="ts-preset" data-preset="inc402">Preset: INC-402 (Deny Lockout)</button>
-            <button class="btn btn-sm" data-action="ts-preset" data-preset="cond">Preset: CEL IP Check</button>
+            <button class="btn btn-sm" data-action="ts-preset" data-preset="inc401">INC-401 (403 Secret)</button>
+            <button class="btn btn-sm" data-action="ts-preset" data-preset="inc402">INC-402 (Deny Lockout)</button>
+            <button class="btn btn-sm" data-action="ts-preset" data-preset="cond">CEL IP Check</button>
+            <button class="btn btn-sm" data-action="ts-preset" data-preset="vpc411">VPC-411 (Perimeter Block)</button>
+            <button class="btn btn-sm" data-action="ts-preset" data-preset="pab412">PAB-412 (Ceiling Check)</button>
           </div>
         </div>
       </div>
@@ -1065,5 +1137,119 @@ export function renderAuditLogsView(state, ui) {
         </table>
       </div>
     </div>
+  `;
+}
+
+// --- 10. ZERO-TRUST: VPC SERVICE CONTROLS, ACCESS LEVELS & PAB ---
+export function renderZeroTrustView(state, ui) {
+  const sub = ui.ztSubTab || 'perimeters';
+  const perims = state.vpcPerimeters || [];
+  const levels = state.accessLevels || [];
+  const pabs = state.pabPolicies || [];
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1>Zero-Trust: VPC-SC, Access Levels &amp; PAB</h1>
+        <p class="page-subtitle">Prevent data exfiltration with VPC Service Controls perimeters, context-aware Access Levels, and IAM v3 Principal Access Boundary ceilings.</p>
+      </div>
+      <div class="page-actions">
+        ${sub === 'pab' ? `<button class="btn btn-primary" data-action="open-pab-modal">+ New PAB Policy</button>` : ''}
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn ${sub === 'perimeters' ? 'active' : ''}" data-action="zt-subtab" data-val="perimeters">VPC-SC Perimeters (${perims.length})</button>
+      <button class="tab-btn ${sub === 'levels' ? 'active' : ''}" data-action="zt-subtab" data-val="levels">Access Levels (${levels.length})</button>
+      <button class="tab-btn ${sub === 'pab' ? 'active' : ''}" data-action="zt-subtab" data-val="pab">Principal Access Boundary (${pabs.length})</button>
+    </div>
+
+    ${sub === 'perimeters' ? `
+      <div class="alert alert-info">VPC Service Controls isolate sensitive APIs (Storage, Secret Manager, BigQuery, KMS) inside service perimeters. Cross-perimeter traffic must satisfy an <strong>Access Level</strong> or a scoped <strong>Ingress Rule</strong>.</div>
+      ${perims.map(p => `
+        <div class="card" style="margin-bottom:14px">
+          <div class="card-header">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <h3 class="card-title">${esc(p.displayName)}</h3>
+                <span class="mono chip chip-neutral">${esc(p.id)}</span>
+                <span class="chip ${p.enforceMode === 'ENFORCED' ? 'chip-green' : 'chip-amber'}">${esc(p.enforceMode)}</span>
+              </div>
+              <div style="font-size:12px;color:var(--fg-muted);margin-top:2px">${esc(p.description)}</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" data-action="toggle-perim-mode" data-perim="${esc(p.id)}" data-mode="${p.enforceMode === 'ENFORCED' ? 'DRY_RUN' : 'ENFORCED'}">Switch to ${p.enforceMode === 'ENFORCED' ? 'DRY_RUN' : 'ENFORCED'}</button>
+              <button class="btn btn-sm btn-primary" data-action="open-ingress-modal" data-perim="${esc(p.id)}">+ Add Ingress Rule</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="form-grid" style="margin-bottom:12px;font-size:12px">
+              <div><strong>Protected Projects:</strong><div class="mono" style="margin-top:3px">${p.projects.map(x => `<span class="chip chip-blue" style="margin:1px">${esc(x)}</span>`).join('')}</div></div>
+              <div><strong>Restricted Services:</strong><div class="mono" style="margin-top:3px">${p.restrictedServices.map(s => `<span class="chip chip-neutral" style="margin:1px">${esc(s)}</span>`).join('')}</div></div>
+              <div><strong>Access Levels:</strong><div class="mono" style="margin-top:3px">${p.accessLevels.map(a => `<span class="chip chip-green" style="margin:1px">${esc(a)}</span>`).join('') || 'None'}</div></div>
+            </div>
+            <div style="font-size:12px;font-weight:600;margin-bottom:6px">Ingress Rules (${p.ingressPolicies.length})</div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Title</th><th>From Identity</th><th>From Project</th><th>Allowed Services</th><th></th></tr></thead>
+                <tbody>
+                  ${p.ingressPolicies.length ? p.ingressPolicies.map(r => `
+                    <tr>
+                      <td><strong>${esc(r.title)}</strong></td>
+                      <td class="mono" style="font-size:11.5px">${esc(r.fromIdentity)}</td>
+                      <td class="mono" style="font-size:11.5px">${esc(r.fromProject || 'Any')}</td>
+                      <td class="mono" style="font-size:11.5px">${esc((r.services || []).join(', ') || '*')}</td>
+                      <td><button class="btn btn-sm btn-danger" data-action="delete-ingress-rule" data-perim="${esc(p.id)}" data-rule="${esc(r.id)}">Remove</button></td>
+                    </tr>
+                  `).join('') : `<tr><td colspan="5" style="color:var(--fg-muted);text-align:center">No ingress rules — external/cross-perimeter calls must match an Access Level.</td></tr>`}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `).join('')}
+    ` : sub === 'levels' ? `
+      <div class="card">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>Access Level ID</th><th>Display Name</th><th>IP Subnetworks</th><th>Device Trust</th><th>Description</th></tr></thead>
+            <tbody>
+              ${levels.map(a => `
+                <tr>
+                  <td class="mono" style="font-weight:600">${esc(a.id)}</td>
+                  <td>${esc(a.displayName)}</td>
+                  <td class="mono">${a.ipPrefixes.length ? a.ipPrefixes.map(x => `${esc(x)}*`).join(', ') : 'Any IP'}</td>
+                  <td>${a.requireDeviceTrusted ? '<span class="chip chip-blue">Required</span>' : '<span class="chip chip-neutral">Optional</span>'}</td>
+                  <td style="font-size:12px;color:var(--fg-secondary)">${esc(a.description)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    ` : `
+      <div class="alert alert-info"><strong>Principal Access Boundary (PAB v3)</strong> enforces the <em>maximum</em> set of resources an identity can ever touch. Even if someone mistakenly grants <code>roles/owner</code> on another project, PAB blocks the request with <code>DENIED_BY_PAB</code>.</div>
+      ${pabs.map(pol => `
+        <div class="card" style="margin-bottom:12px">
+          <div class="card-header">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <h3 class="card-title">${esc(pol.displayName)}</h3>
+                <span class="mono chip chip-neutral">${esc(pol.id)}</span>
+                <span class="chip ${pol.enabled ? 'chip-green' : 'chip-red'}">${pol.enabled ? 'ENFORCED' : 'DISABLED'}</span>
+              </div>
+              <div style="font-size:12px;color:var(--fg-muted);margin-top:2px">${esc(pol.description)}</div>
+            </div>
+            <button class="btn btn-sm ${pol.enabled ? 'btn-danger' : 'btn-success'}" data-action="toggle-pab" data-pab="${esc(pol.id)}">${pol.enabled ? 'Disable Ceiling' : 'Enable Ceiling'}</button>
+          </div>
+          <div class="card-body">
+            <div class="form-grid" style="font-size:12px">
+              <div><strong>Bound Principals:</strong><div class="mono" style="margin-top:4px">${pol.principalBindings.map(m => `<span class="chip chip-amber" style="margin:1px">${esc(m)}</span>`).join('')}</div></div>
+              <div><strong>Allowed Resource Ceiling:</strong><div class="mono" style="margin-top:4px">${pol.allowedResources.map(r => `<span class="chip chip-green" style="margin:1px">${esc(r)}</span>`).join('')}</div></div>
+            </div>
+          </div>
+        </div>
+      `).join('')}
+    `}
   `;
 }

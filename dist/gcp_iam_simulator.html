@@ -2233,6 +2233,147 @@ function createInitialState() {
       }
     ],
 
+    // Access Context Manager: Access Levels for VPC Service Controls
+    accessLevels: [
+      {
+        id: 'corp_trusted_ip',
+        displayName: 'Corporate VPN IP Subnetworks',
+        description: 'Matches traffic originating from Acme corporate office or VPN (10.20.0.0/16).',
+        ipPrefixes: ['10.20.'],
+        requireDeviceTrusted: false
+      },
+      {
+        id: 'managed_device_os',
+        displayName: 'Corp-Managed Endpoint',
+        description: 'Requires endpoint verification signal (Chrome Enterprise / BeyondCorp).',
+        ipPrefixes: [],
+        requireDeviceTrusted: true
+      }
+    ],
+
+    // VPC Service Controls Perimeters
+    vpcPerimeters: [
+      {
+        id: 'perimeter-pci-prod',
+        displayName: 'PCI Production Perimeter',
+        enforceMode: 'ENFORCED',
+        projects: ['projects/prod-payments-core'],
+        restrictedServices: [
+          'storage.googleapis.com',
+          'secretmanager.googleapis.com',
+          'bigquery.googleapis.com',
+          'cloudkms.googleapis.com'
+        ],
+        accessLevels: ['corp_trusted_ip'],
+        ingressPolicies: [],
+        egressPolicies: [],
+        description: 'Protects PCI card settlement buckets and live secrets from data exfiltration.'
+      },
+      {
+        id: 'perimeter-data-prod',
+        displayName: 'Analytics Lakehouse Perimeter',
+        enforceMode: 'ENFORCED',
+        projects: ['projects/prod-analytics-lake'],
+        restrictedServices: [
+          'storage.googleapis.com',
+          'bigquery.googleapis.com'
+        ],
+        accessLevels: ['corp_trusted_ip'],
+        ingressPolicies: [],
+        egressPolicies: [],
+        description: 'Isolates BigQuery lakehouse and raw ingestion storage buckets.'
+      },
+      {
+        id: 'perimeter-sec-core',
+        displayName: 'Security Core KMS Perimeter',
+        enforceMode: 'ENFORCED',
+        projects: ['projects/shared-security-hub'],
+        restrictedServices: [
+          'cloudkms.googleapis.com',
+          'storage.googleapis.com'
+        ],
+        accessLevels: ['corp_trusted_ip'],
+        ingressPolicies: [
+          {
+            id: 'ing-checkout-kms',
+            title: 'Allow Checkout SA CMEK Access',
+            fromIdentity: 'serviceAccount:sa-checkout-runtime@prod-payments-core.iam.gserviceaccount.com',
+            fromProject: 'projects/prod-payments-core',
+            services: ['cloudkms.googleapis.com']
+          }
+        ],
+        egressPolicies: [],
+        description: 'Central CMEK & immutable audit sink boundary.'
+      }
+    ],
+
+    // Principal Access Boundary (PAB v3) Policies
+    pabPolicies: [
+      {
+        id: 'pab-contractors-max-scope',
+        displayName: 'External Contractor Resource Ceiling',
+        enabled: false,
+        principalBindings: ['user:contractor.leo@partner-vendor.io'],
+        allowedResources: ['projects/prod-analytics-lake'],
+        description: 'Hard ceiling ensuring external contractors can ONLY ever access approved analytics resources, even if accidentally granted Owner on PCI projects.'
+      },
+      {
+        id: 'pab-ci-nonprod-only',
+        displayName: 'CI Deployer Non-Prod Guardrail',
+        enabled: true,
+        principalBindings: ['serviceAccount:sa-ci-deployer@dev-app-sandbox.iam.gserviceaccount.com'],
+        allowedResources: ['folders/1002', 'projects/dev-app-sandbox', 'projects/staging-api-platform'],
+        description: 'Prevents sandbox CI/CD identity from touching Production regardless of Allow bindings.'
+      }
+    ],
+
+    // Workforce Identity Federation (Human SSO via SAML 2.0 / Okta)
+    workforcePools: [
+      {
+        id: 'acme-okta-pool',
+        displayName: 'Acme Okta Enterprise Workforce Pool',
+        parent: 'organizations/901234567890',
+        disabled: false,
+        description: 'Federates employees & FinOps analysts via Okta SAML 2.0 without Google Workspace licenses.',
+        providers: [
+          {
+            id: 'okta-saml-prod',
+            displayName: 'Okta SAML 2.0 (Prod)',
+            type: 'SAML',
+            idpEntityId: 'http://www.okta.com/exk9acme12345',
+            acsUrl: 'https://auth.cloud.google/signin-callback/locations/global/workforcePools/acme-okta-pool/providers/okta-saml-prod',
+            attributeMapping: {
+              'google.subject': 'assertion.subject',
+              'google.groups': 'assertion.attributes.groups',
+              'attribute.department': 'assertion.attributes.dept',
+              'attribute.mfa_verified': 'assertion.attributes.mfa_verified'
+            },
+            attributeCondition: "assertion.attributes.dept == 'Finance' || assertion.attributes.dept == 'Security'"
+          }
+        ],
+        sampleAssertions: [
+          {
+            id: 'sara-no-mfa',
+            label: 'Sara Nair (FinOps, MFA OFF)',
+            subject: 'sara.nair@acme-corp.okta',
+            attributes: { dept: 'Finance', groups: ['finops-analysts'], mfa_verified: 'false' }
+          },
+          {
+            id: 'sara-with-mfa',
+            label: 'Sara Nair (FinOps, MFA ON)',
+            subject: 'sara.nair@acme-corp.okta',
+            attributes: { dept: 'Finance', groups: ['finops-analysts'], mfa_verified: 'true' }
+          },
+          {
+            id: 'rohan-marketing',
+            label: 'Rohan Rao (Marketing, MFA ON)',
+            subject: 'rohan.rao@acme-corp.okta',
+            attributes: { dept: 'Marketing', groups: ['marketing-ops'], mfa_verified: 'true' }
+          }
+        ]
+      }
+    ],
+
     // Cached simulation replay results
     lastSimulation: null
   };
@@ -2542,6 +2683,120 @@ const TICKETS = [
           ? 'Zero-downtime downgrade complete! group:payments-devs moved from storage.admin to storage.objectViewer.'
           : hasAdmin ? 'group:payments-devs still holds roles/storage.admin on prod-payments-core.'
             : 'Make sure to replace with roles/storage.objectViewer so active reads keep working!'
+      };
+    }
+  },
+  {
+    id: 'VPC-411',
+    severity: 'P1',
+    xp: 250,
+    category: 'VPC Service Controls',
+    targetTab: 'zeroTrust',
+    targetNode: 'projects/prod-payments-core',
+    title: 'Fix cross-perimeter VPC-SC exfiltration block',
+    brief: 'sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com (calling from projects/prod-analytics-lake, IP 35.200.14.9) is blocked by perimeter-pci-prod accessing storage.googleapis.com. Add a scoped Ingress Rule allowing only that SA from prod-analytics-lake for storage.googleapis.com — keep perimeter-pci-prod ENFORCED!',
+    hints: [
+      'Open Zero-Trust (VPC-SC & PAB) → VPC-SC Perimeters.',
+      'On perimeter-pci-prod, click + Add Ingress Rule.',
+      'Set From Identity: serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com, From Project: projects/prod-analytics-lake, Service: storage.googleapis.com.'
+    ],
+    verify(state, engine) {
+      const p = state.vpcPerimeters.find(x => x.id === 'perimeter-pci-prod');
+      if (!p || p.enforceMode !== 'ENFORCED') {
+        return { passed: false, message: 'Keep perimeter-pci-prod in ENFORCED mode (do not weaken to DRY_RUN).' };
+      }
+      const etl = engine.evaluateVpcSc(state, {
+        principal: 'serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com',
+        effectiveIdentities: engine.expandPrincipalIdentities(state, 'serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com'),
+        ancestorIds: new Set(['organizations/901234567890', 'folders/1001', 'projects/prod-payments-core', 'buckets/acme-pci-settlements']),
+        targetService: 'storage.googleapis.com',
+        originIp: '35.200.14.9',
+        sourceProject: 'projects/prod-analytics-lake',
+        deviceTrusted: false
+      });
+      const rogue = engine.evaluateVpcSc(state, {
+        principal: 'user:david.kim@acme-global.internal',
+        effectiveIdentities: engine.expandPrincipalIdentities(state, 'user:david.kim@acme-global.internal'),
+        ancestorIds: new Set(['organizations/901234567890', 'folders/1001', 'projects/prod-payments-core', 'buckets/acme-pci-settlements']),
+        targetService: 'storage.googleapis.com',
+        originIp: '203.0.113.99',
+        sourceProject: 'projects/dev-app-sandbox',
+        deviceTrusted: false
+      });
+      const ok = etl.verdict === 'ALLOW' && rogue.verdict === 'BLOCKED';
+      return {
+        passed: ok,
+        message: ok
+          ? 'Clean perimeter ingress! sa-etl-pipeline crosses cleanly from prod-analytics-lake while unauthorized traffic stays blocked.'
+          : etl.verdict !== 'ALLOW'
+            ? `sa-etl-pipeline is still blocked: ${etl.message}`
+            : 'Ingress rule is too broad — unauthorized user from dev-app-sandbox was also allowed!'
+      };
+    }
+  },
+  {
+    id: 'PAB-412',
+    severity: 'P2',
+    xp: 225,
+    category: 'Principal Access Boundary',
+    targetTab: 'zeroTrust',
+    targetNode: 'organizations/901234567890',
+    title: 'Enforce PAB ceiling on external contractor',
+    brief: 'Even with conditional IAM grants, external contractor user:contractor.leo@partner-vendor.io has no Principal Access Boundary preventing accidental access to PCI projects. Enable pab-contractors-max-scope scoped strictly to prod-analytics-lake (and NOT prod-payments-core).',
+    hints: [
+      'Open Zero-Trust (VPC-SC & PAB) → Principal Access Boundary tab.',
+      'Enable pab-contractors-max-scope (confirm Allowed Resources includes projects/prod-analytics-lake and NOT prod-payments-core).'
+    ],
+    verify(state, engine) {
+      const leoIds = engine.expandPrincipalIdentities(state, 'user:contractor.leo@partner-vendor.io');
+      const allowLake = engine.evaluatePab(state, leoIds, new Set(['organizations/901234567890', 'folders/1001', 'projects/prod-analytics-lake', 'buckets/acme-datalake-raw']));
+      const blockPci = engine.evaluatePab(state, leoIds, new Set(['organizations/901234567890', 'folders/1001', 'projects/prod-payments-core', 'buckets/acme-pci-settlements']));
+      const ok = allowLake.matchedPolicies.length > 0 && allowLake.allowed && !blockPci.allowed;
+      return {
+        passed: ok,
+        message: ok
+          ? 'Hard ceiling enforced! Even if granted Owner on prod-payments-core, Leo is blocked by PAB while analytics remains reachable.'
+          : allowLake.matchedPolicies.length === 0
+            ? 'Enable pab-contractors-max-scope (or create an active PAB policy binding user:contractor.leo@partner-vendor.io).'
+            : !allowLake.allowed
+              ? 'PAB accidentally blocked prod-analytics-lake! Keep projects/prod-analytics-lake in allowedResources.'
+              : 'PAB still allows access to prod-payments-core! Remove prod-payments-core / org root from allowedResources.'
+      };
+    }
+  },
+  {
+    id: 'WKF-413',
+    severity: 'P2',
+    xp: 250,
+    category: 'Workforce Federation',
+    targetTab: 'serviceAccounts',
+    targetNode: 'projects/prod-analytics-lake',
+    title: 'Harden Okta SAML MFA & onboard FinOps group',
+    brief: 'Okta workforce pool acme-okta-pool currently allows SAML logins without enforcing MFA! Update okta-saml-prod attributeCondition to require assertion.attributes.mfa_verified == "true", and grant roles/bigquery.dataViewer on prod-analytics-lake to principalSet://iam.googleapis.com/locations/global/workforcePools/acme-okta-pool/group/finops-analysts.',
+    hints: [
+      'Service Accounts & WIF → Workforce Federation (Okta) tab → Edit okta-saml-prod Condition.',
+      'Add && assertion.attributes.mfa_verified == "true" (or single quotes) and verify with the SAML Assertion Tester!',
+      'Click Grant FinOps BQ Access (or bind roles/bigquery.dataViewer on projects/prod-analytics-lake).'
+    ],
+    verify(state, engine) {
+      const pool = state.workforcePools.find(p => p.id === 'acme-okta-pool');
+      const prov = pool?.providers?.find(p => p.id === 'okta-saml-prod');
+      if (!prov) return { passed: false, message: 'Provider okta-saml-prod not found.' };
+      const noMfa = engine.evaluateWorkforceAssertion(prov, { subject: 'sara.nair@acme-corp.okta', attributes: { dept: 'Finance', groups: ['finops-analysts'], mfa_verified: 'false' } });
+      const withMfa = engine.evaluateWorkforceAssertion(prov, { subject: 'sara.nair@acme-corp.okta', attributes: { dept: 'Finance', groups: ['finops-analysts'], mfa_verified: 'true' } });
+      const ps = 'principalSet://iam.googleapis.com/locations/global/workforcePools/acme-okta-pool/group/finops-analysts';
+      const bound = (state.allowPolicies['projects/prod-analytics-lake']?.bindings || [])
+        .some(b => b.role === 'roles/bigquery.dataViewer' && b.members.includes(ps));
+      const ok = !noMfa.allowed && withMfa.allowed && bound;
+      return {
+        passed: ok,
+        message: ok
+          ? 'Enterprise SSO hardened! Unverified MFA assertions rejected and FinOps analysts granted least-privilege BigQuery read.'
+          : noMfa.allowed
+            ? 'okta-saml-prod still allows SAML login with mfa_verified == "false"! Require MFA in attributeCondition.'
+            : !withMfa.allowed
+              ? 'Valid Finance analyst with mfa_verified == "true" was rejected — check attributeCondition syntax!'
+              : 'Bind roles/bigquery.dataViewer on projects/prod-analytics-lake to the finops-analysts workforce principalSet.'
       };
     }
   }
@@ -2949,8 +3204,73 @@ function evaluateAccess(state, rawPrincipal, rawPermission, resourceId, ctx = {}
     detail: 'No blocking preventive Organization Policy constraint triggered for this request.'
   });
 
-  // 2. IAM Deny Policies (v2) — Deny ALWAYS overrides Allow!
+  // 1b. VPC Service Controls (Perimeter & Access Levels)
   const ancestorIds = new Set(ancestors.map(a => a.id));
+  const targetService = evalCtx.resourceService;
+  const sourceProject = ctx.sourceProject || '';
+  const deviceTrusted = !!ctx.deviceTrusted;
+  const vpcCheck = evaluateVpcSc(state, {
+    principal,
+    effectiveIdentities,
+    ancestorIds,
+    targetService,
+    originIp: evalCtx.ip,
+    sourceProject,
+    deviceTrusted
+  });
+  if (vpcCheck.verdict === 'BLOCKED') {
+    steps.push({
+      stage: `VPC Service Controls (${vpcCheck.perimeterId})`,
+      status: 'DENY',
+      detail: `${vpcCheck.message} [vpcServiceControlsUniqueIdentifier: ${vpcCheck.uid}]`
+    });
+    return {
+      allowed: false,
+      verdict: 'DENIED_BY_VPC_SC',
+      perimeterId: vpcCheck.perimeterId,
+      principal,
+      permission,
+      resourceId,
+      summary: `Blocked by VPC-SC perimeter "${vpcCheck.perimeterId}" (${targetService}).`,
+      remediation: `Add a scoped Ingress Rule on ${vpcCheck.perimeterId} for ${principal} (fromProject: ${sourceProject || 'external'}) or satisfy Access Level (${vpcCheck.requiredAccessLevels.join(', ')}).`,
+      steps
+    };
+  }
+  steps.push({
+    stage: 'VPC Service Controls',
+    status: vpcCheck.verdict === 'DRY_RUN_DENY' ? 'COND_FALSE' : 'PASS',
+    detail: vpcCheck.message
+  });
+
+  // 1c. Principal Access Boundary (PAB v3) Resource Ceiling
+  const pabCheck = evaluatePab(state, effectiveIdentities, ancestorIds);
+  if (!pabCheck.allowed) {
+    steps.push({
+      stage: `Principal Access Boundary (${pabCheck.policyId})`,
+      status: 'DENY',
+      detail: pabCheck.message
+    });
+    return {
+      allowed: false,
+      verdict: 'DENIED_BY_PAB',
+      pabPolicyId: pabCheck.policyId,
+      principal,
+      permission,
+      resourceId,
+      summary: `Blocked by Principal Access Boundary "${pabCheck.policyId}" (even if Allow role exists!).`,
+      remediation: `PAB defines the maximum resources this identity can ever access. Update ${pabCheck.policyId} only if business-justified.`,
+      steps
+    };
+  }
+  if (pabCheck.matchedPolicies.length > 0) {
+    steps.push({
+      stage: 'Principal Access Boundary (PAB)',
+      status: 'PASS',
+      detail: pabCheck.message
+    });
+  }
+
+  // 2. IAM Deny Policies (v2) — Deny ALWAYS overrides Allow!
   for (const dp of state.denyPolicies) {
     if (!ancestorIds.has(dp.attachedTo)) continue;
     for (const rule of dp.rules) {
@@ -3410,13 +3730,184 @@ function generateTerraformBindingHcl(resourceId, member, role, condition = null)
   return hcl;
 }
 
+// --- VPC Service Controls Evaluation ---
+function evaluateVpcSc(state, { principal, effectiveIdentities, ancestorIds, targetService, originIp = '10.20.1.10', sourceProject = '', deviceTrusted = false }) {
+  const perimeters = state.vpcPerimeters || [];
+  const targetPerim = perimeters.find(p => p.projects.some(pid => ancestorIds.has(pid)));
+  if (!targetPerim) {
+    return { verdict: 'ALLOW', perimeterId: null, message: 'Target project is outside any VPC-SC service perimeter.' };
+  }
+  if (!targetPerim.restrictedServices.includes(targetService)) {
+    return { verdict: 'ALLOW', perimeterId: targetPerim.id, message: `Service ${targetService} is not restricted inside ${targetPerim.id}.` };
+  }
+
+  // Same-perimeter call allowed
+  if (sourceProject && targetPerim.projects.includes(sourceProject)) {
+    return { verdict: 'ALLOW', perimeterId: targetPerim.id, message: `Intra-perimeter call allowed within ${targetPerim.id} (from ${sourceProject}).` };
+  }
+
+  // Access Levels check (Access Context Manager)
+  const accessLevels = state.accessLevels || [];
+  for (const alId of (targetPerim.accessLevels || [])) {
+    const al = accessLevels.find(a => a.id === alId);
+    if (!al) continue;
+    const ipOk = !al.ipPrefixes?.length || al.ipPrefixes.some(pref => originIp.startsWith(pref));
+    const devOk = !al.requireDeviceTrusted || deviceTrusted;
+    if (ipOk && devOk) {
+      return { verdict: 'ALLOW', perimeterId: targetPerim.id, message: `Satisfied Access Level "${al.id}" (origin.ip=${originIp}${deviceTrusted ? ', managed device' : ''}) for ${targetPerim.id}.` };
+    }
+  }
+
+  // Ingress Policies check
+  for (const rule of (targetPerim.ingressPolicies || [])) {
+    const idOk = rule.fromIdentity === 'allIdentities' ||
+      effectiveIdentities?.has(normalizePrincipal(rule.fromIdentity)) ||
+      normalizePrincipal(rule.fromIdentity) === normalizePrincipal(principal);
+    const projOk = !rule.fromProject || rule.fromProject === '*' || rule.fromProject === sourceProject;
+    const svcOk = !rule.services?.length || rule.services.includes('*') || rule.services.includes(targetService);
+    if (idOk && projOk && svcOk) {
+      return { verdict: 'ALLOW', perimeterId: targetPerim.id, message: `Allowed by Ingress Rule "${rule.title || rule.id}" on ${targetPerim.id}.` };
+    }
+  }
+
+  const uid = `vpc-${Math.abs(hashStr(targetPerim.id + principal + targetService)).toString(16).slice(0, 8)}`;
+  const msg = `Request to ${targetService} violates VPC-SC perimeter "${targetPerim.id}" (source=${sourceProject || 'external'}, ip=${originIp}).`;
+  if (targetPerim.enforceMode === 'DRY_RUN') {
+    return {
+      verdict: 'DRY_RUN_DENY',
+      perimeterId: targetPerim.id,
+      uid,
+      requiredAccessLevels: targetPerim.accessLevels || [],
+      message: `[DRY_RUN WOULD DENY] ${msg}`
+    };
+  }
+  return {
+    verdict: 'BLOCKED',
+    perimeterId: targetPerim.id,
+    uid,
+    requiredAccessLevels: targetPerim.accessLevels || [],
+    message: msg
+  };
+}
+
+function hashStr(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h;
+}
+
+// --- Principal Access Boundary (PAB v3) Evaluation ---
+function evaluatePab(state, effectiveIdentities, ancestorIds) {
+  const policies = state.pabPolicies || [];
+  const matchedPolicies = [];
+  for (const pol of policies) {
+    if (!pol.enabled) continue;
+    const applies = (pol.principalBindings || []).some(pb => effectiveIdentities.has(normalizePrincipal(pb)));
+    if (!applies) continue;
+    matchedPolicies.push(pol.id);
+    const inAllowed = (pol.allowedResources || []).some(ar => ancestorIds.has(ar));
+    if (!inAllowed) {
+      return {
+        allowed: false,
+        policyId: pol.id,
+        matchedPolicies,
+        message: `Hard ceiling enforced by PAB "${pol.id}": identity may only access [${pol.allowedResources.join(', ')}].`
+      };
+    }
+  }
+  return {
+    allowed: true,
+    policyId: null,
+    matchedPolicies,
+    message: matchedPolicies.length
+      ? `Target resource lies within active PAB ceiling(s): ${matchedPolicies.join(', ')}.`
+      : 'No active PAB ceiling binds this principal.'
+  };
+}
+
+// --- Workforce Identity Federation SAML Assertion Evaluator (safe parser) ---
+function evaluateWorkforceAssertion(provider, assertion) {
+  const expr = (provider?.attributeCondition || '').trim();
+  if (!expr) {
+    return {
+      allowed: true,
+      mappedSubject: assertion.subject,
+      mappedGroups: assertion.attributes?.groups || [],
+      clauses: ['No attributeCondition configured (accepts all IdP assertions!)']
+    };
+  }
+  const attrs = assertion.attributes || {};
+  const clauses = [];
+
+  function evalAtom(raw) {
+    let a = raw.trim();
+    while (a.startsWith('(') && a.endsWith(')')) a = a.slice(1, -1).trim();
+    const m = a.match(/^assertion\.attributes\.([a-zA-Z0-9_]+)\s*(==|!=)\s*['"]([^'"]*)['"]$/);
+    if (m) {
+      const actual = String(attrs[m[1]] ?? '');
+      const res = m[2] === '==' ? actual === m[3] : actual !== m[3];
+      clauses.push(`${m[1]} ("${actual}") ${m[2]} "${m[3]}" -> ${res ? 'TRUE' : 'FALSE'}`);
+      return res;
+    }
+    clauses.push(`Unsupported assertion clause "${a}" -> FALSE`);
+    return false;
+  }
+
+  function splitOp(s, op) {
+    const out = [];
+    let d = 0, q = null, st = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if ((ch === '"' || ch === "'") && s[i - 1] !== '\\') q = q === ch ? null : (q || ch);
+      else if (!q) {
+        if (ch === '(') d++;
+        else if (ch === ')') d--;
+        else if (d === 0 && s.slice(i, i + op.length) === op) {
+          out.push(s.slice(st, i));
+          i += op.length - 1;
+          st = i + 1;
+        }
+      }
+    }
+    out.push(s.slice(st));
+    return out;
+  }
+
+  function evalOr(s) {
+    let t = s.trim();
+    while (t.startsWith('(') && t.endsWith(')')) t = t.slice(1, -1).trim();
+    const parts = splitOp(t, '||');
+    if (parts.length > 1) return parts.some(p => evalAnd(p));
+    return evalAnd(t);
+  }
+  function evalAnd(s) {
+    let t = s.trim();
+    while (t.startsWith('(') && t.endsWith(')')) t = t.slice(1, -1).trim();
+    const parts = splitOp(t, '&&');
+    if (parts.length > 1) return parts.every(p => evalOr(p));
+    return evalAtom(t);
+  }
+
+  const allowed = evalOr(expr);
+  return {
+    allowed,
+    mappedSubject: assertion.subject,
+    mappedGroups: attrs.groups || [],
+    clauses
+  };
+}
+
     return {
       getResource, getAncestors, getChildren, getRole, normalizePrincipal,
       expandPrincipalIdentities, normalizePerm, permissionMatches,
       evaluateCelCondition, validateCelSyntax, getEffectiveOrgPolicy,
       checkBindingOrgPolicy, evaluateAccess, suggestLeastPrivilegeRole,
       runPolicySimulation, analyzePosture, shortPrincipal,
-      queryPolicyAnalyzer, generateGcloudBindingCmd, generateTerraformBindingHcl
+      queryPolicyAnalyzer, generateGcloudBindingCmd, generateTerraformBindingHcl,
+      evaluateVpcSc, evaluatePab, evaluateWorkforceAssertion
     };
   })();
 
@@ -3978,6 +4469,119 @@ class IamStore {
     this.state.lastSimulation = simResult;
     this.emit();
   }
+
+  // --- VPC Service Controls ---
+  setPerimeterMode(perimeterId, mode) {
+    const p = this.state.vpcPerimeters?.find(x => x.id === perimeterId);
+    if (!p) return { ok: false, error: `Perimeter ${perimeterId} not found.` };
+    p.enforceMode = mode === 'DRY_RUN' ? 'DRY_RUN' : 'ENFORCED';
+    this.appendAudit({
+      severity: p.enforceMode === 'ENFORCED' ? 'NOTICE' : 'WARNING',
+      methodName: 'google.identity.accesscontextmanager.v1.UpdateServicePerimeter',
+      resource: `accessPolicies/90123/servicePerimeters/${perimeterId}`,
+      summary: `Set VPC-SC perimeter ${perimeterId} mode to ${p.enforceMode}`
+    });
+    this.emit({ type: 'info', text: `Perimeter ${perimeterId} set to ${p.enforceMode}.` });
+    return { ok: true };
+  }
+
+  addVpcIngressRule(perimeterId, { title, fromIdentity, fromProject, services }) {
+    const p = this.state.vpcPerimeters?.find(x => x.id === perimeterId);
+    if (!p) return { ok: false, error: `Perimeter ${perimeterId} not found.` };
+    const cleanId = (fromIdentity || '').trim();
+    if (!cleanId) return { ok: false, error: 'From Identity is required.' };
+    const rule = {
+      id: `ing-${Date.now().toString(36)}`,
+      title: (title || 'Scoped Ingress Rule').trim(),
+      fromIdentity: cleanId === 'allIdentities' ? 'allIdentities' : engine.normalizePrincipal(cleanId),
+      fromProject: (fromProject || '').trim(),
+      services: (services || []).map(s => s.trim()).filter(Boolean)
+    };
+    p.ingressPolicies.push(rule);
+    this.appendAudit({
+      severity: cleanId === 'allIdentities' ? 'WARNING' : 'NOTICE',
+      methodName: 'google.identity.accesscontextmanager.v1.UpdateServicePerimeter',
+      resource: `accessPolicies/90123/servicePerimeters/${perimeterId}`,
+      summary: `Added VPC-SC ingress rule "${rule.title}" (${rule.fromIdentity} from ${rule.fromProject || 'any'})`,
+      request: rule
+    });
+    this.emit({ type: 'success', text: `Added ingress rule on ${perimeterId}.` });
+    return { ok: true, id: rule.id };
+  }
+
+  deleteVpcIngressRule(perimeterId, ruleId) {
+    const p = this.state.vpcPerimeters?.find(x => x.id === perimeterId);
+    if (!p) return { ok: false, error: 'Perimeter not found.' };
+    p.ingressPolicies = p.ingressPolicies.filter(r => r.id !== ruleId);
+    this.appendAudit({
+      severity: 'NOTICE',
+      methodName: 'google.identity.accesscontextmanager.v1.UpdateServicePerimeter',
+      resource: `accessPolicies/90123/servicePerimeters/${perimeterId}`,
+      summary: `Deleted ingress rule ${ruleId} from ${perimeterId}`
+    });
+    this.emit({ type: 'info', text: `Removed ingress rule from ${perimeterId}.` });
+    return { ok: true };
+  }
+
+  // --- Principal Access Boundary (PAB v3) ---
+  togglePabPolicy(policyId) {
+    const pol = this.state.pabPolicies?.find(p => p.id === policyId);
+    if (!pol) return { ok: false, error: 'PAB policy not found.' };
+    pol.enabled = !pol.enabled;
+    this.appendAudit({
+      severity: pol.enabled ? 'NOTICE' : 'WARNING',
+      methodName: 'google.iam.v3.PrincipalAccessBoundaryPolicies.UpdatePolicy',
+      resource: `organizations/${this.state.meta.orgId}`,
+      summary: `${pol.enabled ? 'Enabled' : 'Disabled'} PAB policy ${policyId}`
+    });
+    this.emit({ type: pol.enabled ? 'success' : 'warning', text: `${pol.enabled ? 'Enabled' : 'Disabled'} PAB policy ${policyId}.` });
+    return { ok: true };
+  }
+
+  upsertPabPolicy({ id, displayName, enabled = true, principalBindings, allowedResources, description = '' }) {
+    const cleanId = (id || '').trim().replace(/[^a-zA-Z0-9-]/g, '-');
+    if (!cleanId) return { ok: false, error: 'Policy ID is required.' };
+    if (!principalBindings?.length || !allowedResources?.length) {
+      return { ok: false, error: 'At least one principal binding and one allowed resource are required.' };
+    }
+    const existingIdx = this.state.pabPolicies.findIndex(p => p.id === cleanId);
+    const data = {
+      id: cleanId,
+      displayName: displayName || cleanId,
+      enabled: !!enabled,
+      principalBindings: principalBindings.map(p => engine.normalizePrincipal(p)),
+      allowedResources,
+      description
+    };
+    if (existingIdx >= 0) this.state.pabPolicies[existingIdx] = data;
+    else this.state.pabPolicies.push(data);
+    this.appendAudit({
+      severity: 'NOTICE',
+      methodName: 'google.iam.v3.PrincipalAccessBoundaryPolicies.UpsertPolicy',
+      resource: `organizations/${this.state.meta.orgId}`,
+      summary: `${existingIdx >= 0 ? 'Updated' : 'Created'} PAB policy ${cleanId} (${allowedResources.length} allowed resource(s))`,
+      request: data
+    });
+    this.emit({ type: 'success', text: `Saved PAB policy ${cleanId}.` });
+    return { ok: true };
+  }
+
+  // --- Workforce Identity Federation ---
+  updateWorkforceCondition(poolId, providerId, attributeCondition) {
+    const pool = this.state.workforcePools?.find(p => p.id === poolId);
+    const prov = pool?.providers?.find(pr => pr.id === providerId);
+    if (!prov) return { ok: false, error: 'Workforce provider not found.' };
+    prov.attributeCondition = (attributeCondition || '').trim();
+    this.appendAudit({
+      severity: 'NOTICE',
+      methodName: 'google.iam.admin.v1.WorkforcePoolProviders.UpdateProvider',
+      resource: `locations/global/workforcePools/${poolId}/providers/${providerId}`,
+      summary: `Updated SAML attributeCondition on ${providerId}`,
+      request: { attributeCondition: prov.attributeCondition }
+    });
+    this.emit({ type: 'success', text: `Updated attributeCondition on ${providerId}.` });
+    return { ok: true };
+  }
 }
 
     return { IamStore };
@@ -4037,8 +4641,12 @@ function executeCommand(rawInput, store) {
         '  gcloud iam service-accounts keys delete <KEY_ID> --iam-account=<EMAIL>',
         '  gcloud iam roles list [--project=<P>] | describe <ROLE>',
         '  gcloud iam policies list [--attachment-point=<NODE>]',
+        '  gcloud iam principal-access-boundary-policies list | describe <ID>',
+        '  gcloud iam workforce-pools list | describe <POOL>',
+        '  gcloud access-context-manager perimeters list | describe <ID> | update <ID> --mode=ENFORCED|DRY_RUN',
+        '  gcloud access-context-manager levels list',
         '  gcloud org-policies list [--project=<P>] | enable <CONSTRAINT> [--org] | disable <CONSTRAINT> [--org]',
-        '  gcloud policy-troubleshoot iam <RESOURCE> --principal-email=<M> --permission=<PERM>',
+        '  gcloud policy-troubleshoot iam <RESOURCE> --principal-email=<M> --permission=<PERM> [--source-project=<P> --ip=<IP> --device-trusted]',
         '  gcloud asset search-all-iam-policies [--query=<TERM>]',
         '  gcloud logging read [FILTER] [--limit=N]',
         '  clear | whoami | help'
@@ -4207,12 +4815,17 @@ function executeCommand(rawInput, store) {
     }
   }
 
-  // gcloud policy-troubleshoot iam <resource> --principal-email= --permission=
+  // gcloud policy-troubleshoot iam <resource> --principal-email= --permission= [--source-project= --ip= --device-trusted]
   if (g1 === 'policy-troubleshoot' && g2 === 'iam' && g3) {
     const principal = getFlag(args, '--principal-email') || getFlag(args, '--member');
     const perm = getFlag(args, '--permission');
     if (!principal || !perm) return { output: 'ERROR: --principal-email and --permission are required.', error: true };
-    const trace = engine.evaluateAccess(s, principal, perm, g3, {});
+    const ctx = {
+      sourceProject: getFlag(args, '--source-project') || '',
+      ip: getFlag(args, '--ip') || '10.20.1.10',
+      deviceTrusted: args.includes('--device-trusted')
+    };
+    const trace = engine.evaluateAccess(s, principal, perm, g3, ctx);
     const lines = [
       `access: ${trace.allowed ? 'GRANTED' : 'NOT_GRANTED'} (${trace.verdict})`,
       `summary: ${trace.summary}`,
@@ -4221,6 +4834,55 @@ function executeCommand(rawInput, store) {
     for (const st of trace.steps) lines.push(`  [${st.status}] ${st.stage}: ${st.detail}`);
     if (trace.remediation) lines.push(`hint: ${trace.remediation}`);
     return { output: lines.join('\n') };
+  }
+
+  // gcloud access-context-manager (VPC Service Controls)
+  if (g1 === 'access-context-manager') {
+    if (g2 === 'perimeters') {
+      if (g3 === 'list') {
+        return {
+          output: `PERIMETER              MODE      PROJECTS                    INGRESS_RULES\n` +
+            s.vpcPerimeters.map(p => `${p.id.padEnd(22)} ${p.enforceMode.padEnd(9)} ${p.projects.map(x => x.replace('projects/', '')).join(',').padEnd(27)} ${p.ingressPolicies.length}`).join('\n')
+        };
+      }
+      if (g3 === 'describe' && args[4]) {
+        const p = s.vpcPerimeters.find(x => x.id === args[4]);
+        if (!p) return { output: `ERROR: perimeter [${args[4]}] not found.`, error: true };
+        return { output: JSON.stringify(p, null, 2) };
+      }
+      if (g3 === 'update' && args[4]) {
+        const mode = getFlag(args, '--mode');
+        if (!mode) return { output: 'ERROR: specify --mode=ENFORCED or --mode=DRY_RUN', error: true };
+        const res = store.setPerimeterMode(args[4], mode);
+        return res.ok ? { output: `Updated perimeter [${args[4]}] mode=${mode}.` } : { output: `ERROR: ${res.error}`, error: true };
+      }
+    }
+    if (g2 === 'levels' && g3 === 'list') {
+      return { output: s.accessLevels.map(a => `${a.id.padEnd(22)} ${a.displayName}`).join('\n') };
+    }
+  }
+
+  // gcloud iam principal-access-boundary-policies / workforce-pools
+  if (g1 === 'iam' && g2 === 'principal-access-boundary-policies') {
+    if (g3 === 'list') {
+      return {
+        output: `POLICY_ID                  ENABLED  ALLOWED_RESOURCES\n` +
+          s.pabPolicies.map(p => `${p.id.padEnd(26)} ${String(p.enabled).padEnd(8)} ${p.allowedResources.join(', ')}`).join('\n')
+      };
+    }
+    if (g3 === 'describe' && args[4]) {
+      const p = s.pabPolicies.find(x => x.id === args[4]);
+      return p ? { output: JSON.stringify(p, null, 2) } : { output: `ERROR: PAB policy [${args[4]}] not found.`, error: true };
+    }
+  }
+  if (g1 === 'iam' && g2 === 'workforce-pools') {
+    if (g3 === 'list') {
+      return { output: s.workforcePools.map(p => `${p.id.padEnd(20)} ${p.parent.padEnd(28)} ${p.providers.length} provider(s)`).join('\n') };
+    }
+    if (g3 === 'describe' && args[4]) {
+      const p = s.workforcePools.find(x => x.id === args[4]);
+      return p ? { output: JSON.stringify(p, null, 2) } : { output: `ERROR: workforce pool [${args[4]}] not found.`, error: true };
+    }
   }
 
   // gcloud asset search-all-iam-policies
@@ -4277,6 +4939,7 @@ const NAV_ITEMS = [
   { id: 'serviceAccounts', label: 'Service Accounts & WIF', icon: 'M16 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2M8.5 11a4 4 0 100-8 4 4 0 000 8zM20 8v6M23 11h-6' },
   { id: 'roles', label: 'Roles & Custom Studio', icon: 'M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z' },
   { id: 'orgPolicies', label: 'Organization Policies', icon: 'M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1' },
+  { id: 'zeroTrust', label: 'Zero-Trust & VPC-SC', icon: 'M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z' },
   { id: 'troubleshooter', label: 'Troubleshooter & Sim', icon: 'M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z' },
   { id: 'analyzer', label: 'Policy Analyzer', icon: 'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z' },
   { id: 'pam', label: 'Privileged Access (PAM)', icon: 'M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z' },
@@ -4717,7 +5380,8 @@ function renderServiceAccountsView(state, ui) {
 
     <div class="tabs">
       <button class="tab-btn ${sub === 'accounts' ? 'active' : ''}" data-action="sa-subtab" data-val="accounts">Service Accounts (${state.serviceAccounts.length})</button>
-      <button class="tab-btn ${sub === 'wif' ? 'active' : ''}" data-action="sa-subtab" data-val="wif">Workload Identity Pools (${state.wifPools.length})</button>
+      <button class="tab-btn ${sub === 'wif' ? 'active' : ''}" data-action="sa-subtab" data-val="wif">Workload Identity (${state.wifPools.length})</button>
+      <button class="tab-btn ${sub === 'workforce' ? 'active' : ''}" data-action="sa-subtab" data-val="workforce">Workforce Federation — Okta (${(state.workforcePools || []).length})</button>
     </div>
 
     ${sub === 'accounts' ? `
@@ -4785,7 +5449,7 @@ function renderServiceAccountsView(state, ui) {
           `;
         }).join('')}
       </div>
-    ` : `
+    ` : sub === 'wif' ? `
       <div class="alert alert-info">Workload Identity Federation replaces downloadable JSON keys with short-lived OIDC / AWS token exchanges using IAM <code>principalSet://</code> bindings.</div>
       ${state.wifPools.map(pool => `
         <div class="card" style="margin-bottom:12px">
@@ -4799,18 +5463,73 @@ function renderServiceAccountsView(state, ui) {
           <div class="card-body">
             ${pool.providers.map(pr => `
               <div style="padding:10px;border:1px solid var(--bd);border-radius:6px;background:var(--bg-elevated)">
-                <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+                <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
                   <span class="chip chip-blue">${esc(pr.type)}</span>
                   <strong>${esc(pr.id)}</strong>
                   <span class="mono" style="font-size:11.5px;color:var(--fg-muted)">${esc(pr.issuerUri || `AWS Account ${pr.accountId}`)}</span>
                 </div>
                 <div style="font-size:12px;margin-bottom:4px"><strong>Attribute Condition:</strong> <code style="color:var(--primary)">${esc(pr.attributeCondition)}</code></div>
-                <div style="font-size:12px"><strong>PrincipalSet Template:</strong> <code class="mono" style="font-size:11px">principalSet://iam.googleapis.com/projects/${esc(pool.projectNumber)}/locations/global/workloadIdentityPools/${esc(pool.id)}/attribute.repository/acme/checkout-api</code></div>
+                <div style="font-size:12px;overflow-wrap:anywhere"><strong>PrincipalSet Template:</strong> <code class="mono" style="font-size:11px">principalSet://iam.googleapis.com/projects/${esc(pool.projectNumber)}/locations/global/workloadIdentityPools/${esc(pool.id)}/attribute.repository/acme/checkout-api</code></div>
               </div>
             `).join('')}
           </div>
         </div>
       `).join('')}
+    ` : `
+      <div class="alert alert-info">Workforce Identity Federation connects human identities from external IdPs (Okta / Entra ID / Ping via SAML 2.0 or OIDC) directly into Google Cloud IAM without creating Google Workspace accounts.</div>
+      ${(state.workforcePools || []).map(pool => {
+        const prov = pool.providers[0];
+        const testResults = (pool.sampleAssertions || []).map(a => ({
+          ...a,
+          eval: engine.evaluateWorkforceAssertion(prov, a)
+        }));
+        const hasMfaCheck = (prov.attributeCondition || '').includes('mfa_verified');
+        return `
+          <div class="card" style="margin-bottom:14px">
+            <div class="card-header">
+              <div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <h3 class="card-title">${esc(pool.displayName)}</h3>
+                  <span class="mono chip chip-neutral">${esc(pool.id)}</span>
+                  ${hasMfaCheck ? '<span class="chip chip-green">MFA ENFORCED</span>' : '<span class="chip chip-red">MFA NOT ENFORCED</span>'}
+                </div>
+                <div style="font-size:12px;color:var(--fg-muted)">Scope: <span class="mono">${esc(pool.parent)}</span> · ${esc(pool.description)}</div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn btn-sm" data-action="edit-workforce-cond" data-pool="${esc(pool.id)}" data-provider="${esc(prov.id)}">Edit Condition</button>
+                <button class="btn btn-sm btn-primary" data-action="bind-workforce-quick" data-pool="${esc(pool.id)}">Grant FinOps BQ Access</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div style="padding:10px;border:1px solid var(--bd);border-radius:6px;background:var(--bg-elevated);margin-bottom:12px">
+                <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
+                  <span class="chip chip-blue">SAML 2.0</span>
+                  <strong>${esc(prov.displayName)}</strong>
+                  <span class="mono" style="font-size:11px;color:var(--fg-muted)">${esc(prov.idpEntityId)}</span>
+                </div>
+                <div style="font-size:12px;margin-bottom:6px"><strong>Attribute Condition:</strong> <code style="color:var(--primary)">${esc(prov.attributeCondition || '(empty — accepts all logins!)')}</code></div>
+                <div style="font-size:11.5px;color:var(--fg-secondary);overflow-wrap:anywhere"><strong>Group PrincipalSet:</strong> <code class="mono">principalSet://iam.googleapis.com/locations/global/workforcePools/${esc(pool.id)}/group/finops-analysts</code></div>
+              </div>
+              <h4 style="margin:0 0 8px;font-size:12.5px">Live SAML Assertion Simulator</h4>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>Simulated Login</th><th>Attributes</th><th>Result</th><th>Evaluation Trace</th></tr></thead>
+                  <tbody>
+                    ${testResults.map(r => `
+                      <tr>
+                        <td><strong>${esc(r.label)}</strong><div class="mono" style="font-size:11px;color:var(--fg-muted)">${esc(r.subject)}</div></td>
+                        <td class="mono" style="font-size:11px">dept=${esc(r.attributes.dept)}, mfa=${esc(r.attributes.mfa_verified)}, groups=[${esc(r.attributes.groups.join(','))}]</td>
+                        <td>${r.eval.allowed ? '<span class="chip chip-green">ALLOW SSO</span>' : '<span class="chip chip-red">REJECTED</span>'}</td>
+                        <td style="font-size:11.5px;color:var(--fg-secondary)">${esc(r.eval.clauses.join(' · '))}</td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('')}
     `}
   `;
 }
@@ -4987,12 +5706,27 @@ function renderTroubleshooterView(state, ui) {
               <label>Override Resource Full Name (optional prefix test)</label>
               <input class="input mono" id="ts-resname" placeholder="e.g. //storage.googleapis.com/.../partner-ro/a.csv" value="${esc(ts.resourceName)}" />
             </div>
+            <div class="form-group">
+              <label>Source Project (VPC-SC cross-perimeter test)</label>
+              <select class="select mono" id="ts-source-proj">
+                <option value="" ${!ts.sourceProject ? 'selected' : ''}>External / Unspecified</option>
+                ${state.resources.filter(r => r.type === 'project').map(p => `<option value="${esc(p.id)}" ${ts.sourceProject === p.id ? 'selected' : ''}>${esc(p.id)}</option>`).join('')}
+              </select>
+            </div>
+            <div class="form-group" style="justify-content:flex-end">
+              <label class="switch-row" style="padding:8px 0">
+                <input type="checkbox" id="ts-device-trusted" ${ts.deviceTrusted ? 'checked' : ''} />
+                Corp-managed endpoint (BeyondCorp)
+              </label>
+            </div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button class="btn btn-primary" data-action="run-troubleshoot">Run Troubleshooter</button>
-            <button class="btn btn-sm" data-action="ts-preset" data-preset="inc401">Preset: INC-401 (403 Secret)</button>
-            <button class="btn btn-sm" data-action="ts-preset" data-preset="inc402">Preset: INC-402 (Deny Lockout)</button>
-            <button class="btn btn-sm" data-action="ts-preset" data-preset="cond">Preset: CEL IP Check</button>
+            <button class="btn btn-sm" data-action="ts-preset" data-preset="inc401">INC-401 (403 Secret)</button>
+            <button class="btn btn-sm" data-action="ts-preset" data-preset="inc402">INC-402 (Deny Lockout)</button>
+            <button class="btn btn-sm" data-action="ts-preset" data-preset="cond">CEL IP Check</button>
+            <button class="btn btn-sm" data-action="ts-preset" data-preset="vpc411">VPC-411 (Perimeter Block)</button>
+            <button class="btn btn-sm" data-action="ts-preset" data-preset="pab412">PAB-412 (Ceiling Check)</button>
           </div>
         </div>
       </div>
@@ -5316,11 +6050,125 @@ function renderAuditLogsView(state, ui) {
   `;
 }
 
+// --- 10. ZERO-TRUST: VPC SERVICE CONTROLS, ACCESS LEVELS & PAB ---
+function renderZeroTrustView(state, ui) {
+  const sub = ui.ztSubTab || 'perimeters';
+  const perims = state.vpcPerimeters || [];
+  const levels = state.accessLevels || [];
+  const pabs = state.pabPolicies || [];
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1>Zero-Trust: VPC-SC, Access Levels &amp; PAB</h1>
+        <p class="page-subtitle">Prevent data exfiltration with VPC Service Controls perimeters, context-aware Access Levels, and IAM v3 Principal Access Boundary ceilings.</p>
+      </div>
+      <div class="page-actions">
+        ${sub === 'pab' ? `<button class="btn btn-primary" data-action="open-pab-modal">+ New PAB Policy</button>` : ''}
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn ${sub === 'perimeters' ? 'active' : ''}" data-action="zt-subtab" data-val="perimeters">VPC-SC Perimeters (${perims.length})</button>
+      <button class="tab-btn ${sub === 'levels' ? 'active' : ''}" data-action="zt-subtab" data-val="levels">Access Levels (${levels.length})</button>
+      <button class="tab-btn ${sub === 'pab' ? 'active' : ''}" data-action="zt-subtab" data-val="pab">Principal Access Boundary (${pabs.length})</button>
+    </div>
+
+    ${sub === 'perimeters' ? `
+      <div class="alert alert-info">VPC Service Controls isolate sensitive APIs (Storage, Secret Manager, BigQuery, KMS) inside service perimeters. Cross-perimeter traffic must satisfy an <strong>Access Level</strong> or a scoped <strong>Ingress Rule</strong>.</div>
+      ${perims.map(p => `
+        <div class="card" style="margin-bottom:14px">
+          <div class="card-header">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <h3 class="card-title">${esc(p.displayName)}</h3>
+                <span class="mono chip chip-neutral">${esc(p.id)}</span>
+                <span class="chip ${p.enforceMode === 'ENFORCED' ? 'chip-green' : 'chip-amber'}">${esc(p.enforceMode)}</span>
+              </div>
+              <div style="font-size:12px;color:var(--fg-muted);margin-top:2px">${esc(p.description)}</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" data-action="toggle-perim-mode" data-perim="${esc(p.id)}" data-mode="${p.enforceMode === 'ENFORCED' ? 'DRY_RUN' : 'ENFORCED'}">Switch to ${p.enforceMode === 'ENFORCED' ? 'DRY_RUN' : 'ENFORCED'}</button>
+              <button class="btn btn-sm btn-primary" data-action="open-ingress-modal" data-perim="${esc(p.id)}">+ Add Ingress Rule</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="form-grid" style="margin-bottom:12px;font-size:12px">
+              <div><strong>Protected Projects:</strong><div class="mono" style="margin-top:3px">${p.projects.map(x => `<span class="chip chip-blue" style="margin:1px">${esc(x)}</span>`).join('')}</div></div>
+              <div><strong>Restricted Services:</strong><div class="mono" style="margin-top:3px">${p.restrictedServices.map(s => `<span class="chip chip-neutral" style="margin:1px">${esc(s)}</span>`).join('')}</div></div>
+              <div><strong>Access Levels:</strong><div class="mono" style="margin-top:3px">${p.accessLevels.map(a => `<span class="chip chip-green" style="margin:1px">${esc(a)}</span>`).join('') || 'None'}</div></div>
+            </div>
+            <div style="font-size:12px;font-weight:600;margin-bottom:6px">Ingress Rules (${p.ingressPolicies.length})</div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Title</th><th>From Identity</th><th>From Project</th><th>Allowed Services</th><th></th></tr></thead>
+                <tbody>
+                  ${p.ingressPolicies.length ? p.ingressPolicies.map(r => `
+                    <tr>
+                      <td><strong>${esc(r.title)}</strong></td>
+                      <td class="mono" style="font-size:11.5px">${esc(r.fromIdentity)}</td>
+                      <td class="mono" style="font-size:11.5px">${esc(r.fromProject || 'Any')}</td>
+                      <td class="mono" style="font-size:11.5px">${esc((r.services || []).join(', ') || '*')}</td>
+                      <td><button class="btn btn-sm btn-danger" data-action="delete-ingress-rule" data-perim="${esc(p.id)}" data-rule="${esc(r.id)}">Remove</button></td>
+                    </tr>
+                  `).join('') : `<tr><td colspan="5" style="color:var(--fg-muted);text-align:center">No ingress rules — external/cross-perimeter calls must match an Access Level.</td></tr>`}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `).join('')}
+    ` : sub === 'levels' ? `
+      <div class="card">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>Access Level ID</th><th>Display Name</th><th>IP Subnetworks</th><th>Device Trust</th><th>Description</th></tr></thead>
+            <tbody>
+              ${levels.map(a => `
+                <tr>
+                  <td class="mono" style="font-weight:600">${esc(a.id)}</td>
+                  <td>${esc(a.displayName)}</td>
+                  <td class="mono">${a.ipPrefixes.length ? a.ipPrefixes.map(x => `${esc(x)}*`).join(', ') : 'Any IP'}</td>
+                  <td>${a.requireDeviceTrusted ? '<span class="chip chip-blue">Required</span>' : '<span class="chip chip-neutral">Optional</span>'}</td>
+                  <td style="font-size:12px;color:var(--fg-secondary)">${esc(a.description)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    ` : `
+      <div class="alert alert-info"><strong>Principal Access Boundary (PAB v3)</strong> enforces the <em>maximum</em> set of resources an identity can ever touch. Even if someone mistakenly grants <code>roles/owner</code> on another project, PAB blocks the request with <code>DENIED_BY_PAB</code>.</div>
+      ${pabs.map(pol => `
+        <div class="card" style="margin-bottom:12px">
+          <div class="card-header">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <h3 class="card-title">${esc(pol.displayName)}</h3>
+                <span class="mono chip chip-neutral">${esc(pol.id)}</span>
+                <span class="chip ${pol.enabled ? 'chip-green' : 'chip-red'}">${pol.enabled ? 'ENFORCED' : 'DISABLED'}</span>
+              </div>
+              <div style="font-size:12px;color:var(--fg-muted);margin-top:2px">${esc(pol.description)}</div>
+            </div>
+            <button class="btn btn-sm ${pol.enabled ? 'btn-danger' : 'btn-success'}" data-action="toggle-pab" data-pab="${esc(pol.id)}">${pol.enabled ? 'Disable Ceiling' : 'Enable Ceiling'}</button>
+          </div>
+          <div class="card-body">
+            <div class="form-grid" style="font-size:12px">
+              <div><strong>Bound Principals:</strong><div class="mono" style="margin-top:4px">${pol.principalBindings.map(m => `<span class="chip chip-amber" style="margin:1px">${esc(m)}</span>`).join('')}</div></div>
+              <div><strong>Allowed Resource Ceiling:</strong><div class="mono" style="margin-top:4px">${pol.allowedResources.map(r => `<span class="chip chip-green" style="margin:1px">${esc(r)}</span>`).join('')}</div></div>
+            </div>
+          </div>
+        </div>
+      `).join('')}
+    `}
+  `;
+}
+
     return {
       esc, sevChip, NAV_ITEMS, renderActiveTicketBanner, renderHierarchyTree,
       renderTopologySvg, renderOverview, renderIamView, renderServiceAccountsView,
       renderRolesView, renderOrgPoliciesView, renderTroubleshooterView,
-      renderAnalyzerView, renderPamView, renderAuditLogsView
+      renderAnalyzerView, renderPamView, renderAuditLogsView, renderZeroTrustView
     };
   })();
 
@@ -5453,6 +6301,7 @@ function renderAll(state = store.state, toast = null) {
     case 'serviceAccounts': body = views.renderServiceAccountsView(state, ui); break;
     case 'roles': body = views.renderRolesView(state, ui); break;
     case 'orgPolicies': body = views.renderOrgPoliciesView(state); break;
+    case 'zeroTrust': body = views.renderZeroTrustView(state, ui); break;
     case 'troubleshooter': body = views.renderTroubleshooterView(state, ui); break;
     case 'analyzer': body = views.renderAnalyzerView(state, ui, posture); break;
     case 'pam': body = views.renderPamView(state); break;
@@ -6041,7 +6890,9 @@ document.addEventListener('click', e => {
       resourceId: document.getElementById('ts-resource').value,
       simTime: document.getElementById('ts-time').value.trim(),
       ip: document.getElementById('ts-ip').value.trim(),
-      resourceName: document.getElementById('ts-resname').value.trim()
+      resourceName: document.getElementById('ts-resname').value.trim(),
+      sourceProject: document.getElementById('ts-source-proj').value,
+      deviceTrusted: document.getElementById('ts-device-trusted').checked
     };
     ui.lastTrace = engine.evaluateAccess(store.state, ui.tsForm.principal, ui.tsForm.permission, ui.tsForm.resourceId, ui.tsForm);
     renderAll();
@@ -6049,14 +6900,109 @@ document.addEventListener('click', e => {
   }
   if (a === 'ts-preset') {
     if (el.dataset.preset === 'inc401') {
-      ui.tsForm = { principal: 'serviceAccount:sa-checkout-runtime@prod-payments-core.iam.gserviceaccount.com', permission: 'secretmanager.versions.access', resourceId: 'secrets/secret-stripe-live-key', simTime: store.state.meta.simTime, ip: '10.20.4.18', resourceName: '' };
+      ui.tsForm = { principal: 'serviceAccount:sa-checkout-runtime@prod-payments-core.iam.gserviceaccount.com', permission: 'secretmanager.versions.access', resourceId: 'secrets/secret-stripe-live-key', simTime: store.state.meta.simTime, ip: '10.20.4.18', resourceName: '', sourceProject: 'projects/prod-payments-core', deviceTrusted: false };
     } else if (el.dataset.preset === 'inc402') {
-      ui.tsForm = { principal: 'user:alice.chen@acme-global.internal', permission: 'storage.objects.delete', resourceId: 'buckets/acme-dev-artifacts', simTime: store.state.meta.simTime, ip: '10.20.3.11', resourceName: '' };
+      ui.tsForm = { principal: 'user:alice.chen@acme-global.internal', permission: 'storage.objects.delete', resourceId: 'buckets/acme-dev-artifacts', simTime: store.state.meta.simTime, ip: '10.20.3.11', resourceName: '', sourceProject: '', deviceTrusted: false };
+    } else if (el.dataset.preset === 'vpc411') {
+      ui.tsForm = { principal: 'serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com', permission: 'storage.objects.get', resourceId: 'buckets/acme-pci-settlements', simTime: store.state.meta.simTime, ip: '35.200.14.9', resourceName: '', sourceProject: 'projects/prod-analytics-lake', deviceTrusted: false };
+    } else if (el.dataset.preset === 'pab412') {
+      ui.tsForm = { principal: 'user:contractor.leo@partner-vendor.io', permission: 'storage.objects.get', resourceId: 'buckets/acme-pci-settlements', simTime: store.state.meta.simTime, ip: '10.20.1.10', resourceName: '', sourceProject: '', deviceTrusted: false };
     } else {
-      ui.tsForm = { principal: 'user:alice.chen@acme-global.internal', permission: 'compute.instances.start', resourceId: 'compute/vm-payment-gw-01', simTime: store.state.meta.simTime, ip: '203.0.113.55', resourceName: '' };
+      ui.tsForm = { principal: 'user:alice.chen@acme-global.internal', permission: 'compute.instances.start', resourceId: 'compute/vm-payment-gw-01', simTime: store.state.meta.simTime, ip: '203.0.113.55', resourceName: '', sourceProject: '', deviceTrusted: false };
     }
     ui.lastTrace = engine.evaluateAccess(store.state, ui.tsForm.principal, ui.tsForm.permission, ui.tsForm.resourceId, ui.tsForm);
     renderAll();
+    return;
+  }
+  if (a === 'zt-subtab') { ui.ztSubTab = el.dataset.val; renderAll(); return; }
+  if (a === 'toggle-perim-mode') { store.setPerimeterMode(el.dataset.perim, el.dataset.mode); return; }
+  if (a === 'delete-ingress-rule') { store.deleteVpcIngressRule(el.dataset.perim, el.dataset.rule); return; }
+  if (a === 'open-ingress-modal') {
+    const pid = el.dataset.perim;
+    openModal(
+      `Add VPC-SC Ingress Rule on ${pid}`,
+      `
+        <div class="form-group"><label>Rule Title</label><input class="input" id="ing-title" value="ETL Analytics Cross-Perimeter Read" /></div>
+        <div class="form-group"><label>From Identity</label><input class="input mono" id="ing-id" value="serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com" /></div>
+        <div class="form-group">
+          <label>From Project</label>
+          <select class="select mono" id="ing-proj">
+            ${store.state.resources.filter(r => r.type === 'project').map(p => `<option value="${esc(p.id)}" ${p.id === 'projects/prod-analytics-lake' ? 'selected' : ''}>${esc(p.id)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-group"><label>Allowed Services (comma-separated)</label><input class="input mono" id="ing-svcs" value="storage.googleapis.com" /></div>
+      `,
+      `<button class="btn" data-action="close-modal">Cancel</button><button class="btn btn-primary" id="btn-save-ing">Save Ingress Rule</button>`
+    );
+    document.getElementById('btn-save-ing').addEventListener('click', () => {
+      const res = store.addVpcIngressRule(pid, {
+        title: document.getElementById('ing-title').value,
+        fromIdentity: document.getElementById('ing-id').value,
+        fromProject: document.getElementById('ing-proj').value,
+        services: document.getElementById('ing-svcs').value.split(',')
+      });
+      if (!res.ok) { showToast({ type: 'error', text: res.error }); return; }
+      closeModal();
+    });
+    return;
+  }
+  if (a === 'toggle-pab') { store.togglePabPolicy(el.dataset.pab); return; }
+  if (a === 'open-pab-modal') {
+    const projs = store.state.resources.filter(r => r.type === 'project' || r.type === 'folder');
+    openModal(
+      'Create Principal Access Boundary (PAB v3)',
+      `
+        <div class="form-group"><label>Policy ID</label><input class="input mono" id="pab-id" placeholder="pab-vendor-ceiling" /></div>
+        <div class="form-group"><label>Display Name</label><input class="input" id="pab-name" placeholder="Vendor Max Resource Scope" /></div>
+        <div class="form-group"><label>Bound Principals (comma-separated)</label><input class="input mono" id="pab-principals" placeholder="user:contractor.leo@partner-vendor.io" /></div>
+        <div class="form-group">
+          <label>Allowed Resources (ceiling)</label>
+          <div class="perm-grid" style="max-height:160px">
+            ${projs.map(p => `<label class="perm-item"><input type="checkbox" class="pab-res-cb" value="${esc(p.id)}" /><span class="mono">${esc(p.id)}</span></label>`).join('')}
+          </div>
+        </div>
+      `,
+      `<button class="btn" data-action="close-modal">Cancel</button><button class="btn btn-primary" id="btn-save-pab">Create PAB Policy</button>`
+    );
+    document.getElementById('btn-save-pab').addEventListener('click', () => {
+      const allowed = [...document.querySelectorAll('.pab-res-cb:checked')].map(c => c.value);
+      const res = store.upsertPabPolicy({
+        id: document.getElementById('pab-id').value,
+        displayName: document.getElementById('pab-name').value,
+        enabled: true,
+        principalBindings: document.getElementById('pab-principals').value.split(',').map(s => s.trim()).filter(Boolean),
+        allowedResources: allowed
+      });
+      if (!res.ok) { showToast({ type: 'error', text: res.error }); return; }
+      closeModal();
+    });
+    return;
+  }
+  if (a === 'edit-workforce-cond') {
+    const pool = store.state.workforcePools.find(p => p.id === el.dataset.pool);
+    const prov = pool?.providers?.find(p => p.id === el.dataset.provider);
+    if (!prov) return;
+    openModal(
+      `Edit SAML Condition — ${prov.id}`,
+      `
+        <div class="alert alert-info">Tip: Append <code>&amp;&amp; assertion.attributes.mfa_verified == 'true'</code> so non-MFA Okta logins are rejected.</div>
+        <div class="form-group"><label>Attribute Condition</label><textarea class="textarea mono" id="wf-cond">${esc(prov.attributeCondition)}</textarea></div>
+        <button type="button" class="btn btn-sm" id="btn-wf-mfa-preset">Apply MFA Hardening Preset</button>
+      `,
+      `<button class="btn" data-action="close-modal">Cancel</button><button class="btn btn-primary" id="btn-save-wf">Save Condition</button>`
+    );
+    document.getElementById('btn-wf-mfa-preset').addEventListener('click', () => {
+      document.getElementById('wf-cond').value = "(assertion.attributes.dept == 'Finance' || assertion.attributes.dept == 'Security') && assertion.attributes.mfa_verified == 'true'";
+    });
+    document.getElementById('btn-save-wf').addEventListener('click', () => {
+      store.updateWorkforceCondition(pool.id, prov.id, document.getElementById('wf-cond').value);
+      closeModal();
+    });
+    return;
+  }
+  if (a === 'bind-workforce-quick') {
+    const ps = `principalSet://iam.googleapis.com/locations/global/workforcePools/${el.dataset.pool}/group/finops-analysts`;
+    openGrantModal('projects/prod-analytics-lake', ps, 'roles/bigquery.dataViewer');
     return;
   }
   if (a === 'run-simulation') {

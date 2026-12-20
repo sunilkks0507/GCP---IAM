@@ -557,4 +557,117 @@ export class IamStore {
     this.state.lastSimulation = simResult;
     this.emit();
   }
+
+  // --- VPC Service Controls ---
+  setPerimeterMode(perimeterId, mode) {
+    const p = this.state.vpcPerimeters?.find(x => x.id === perimeterId);
+    if (!p) return { ok: false, error: `Perimeter ${perimeterId} not found.` };
+    p.enforceMode = mode === 'DRY_RUN' ? 'DRY_RUN' : 'ENFORCED';
+    this.appendAudit({
+      severity: p.enforceMode === 'ENFORCED' ? 'NOTICE' : 'WARNING',
+      methodName: 'google.identity.accesscontextmanager.v1.UpdateServicePerimeter',
+      resource: `accessPolicies/90123/servicePerimeters/${perimeterId}`,
+      summary: `Set VPC-SC perimeter ${perimeterId} mode to ${p.enforceMode}`
+    });
+    this.emit({ type: 'info', text: `Perimeter ${perimeterId} set to ${p.enforceMode}.` });
+    return { ok: true };
+  }
+
+  addVpcIngressRule(perimeterId, { title, fromIdentity, fromProject, services }) {
+    const p = this.state.vpcPerimeters?.find(x => x.id === perimeterId);
+    if (!p) return { ok: false, error: `Perimeter ${perimeterId} not found.` };
+    const cleanId = (fromIdentity || '').trim();
+    if (!cleanId) return { ok: false, error: 'From Identity is required.' };
+    const rule = {
+      id: `ing-${Date.now().toString(36)}`,
+      title: (title || 'Scoped Ingress Rule').trim(),
+      fromIdentity: cleanId === 'allIdentities' ? 'allIdentities' : engine.normalizePrincipal(cleanId),
+      fromProject: (fromProject || '').trim(),
+      services: (services || []).map(s => s.trim()).filter(Boolean)
+    };
+    p.ingressPolicies.push(rule);
+    this.appendAudit({
+      severity: cleanId === 'allIdentities' ? 'WARNING' : 'NOTICE',
+      methodName: 'google.identity.accesscontextmanager.v1.UpdateServicePerimeter',
+      resource: `accessPolicies/90123/servicePerimeters/${perimeterId}`,
+      summary: `Added VPC-SC ingress rule "${rule.title}" (${rule.fromIdentity} from ${rule.fromProject || 'any'})`,
+      request: rule
+    });
+    this.emit({ type: 'success', text: `Added ingress rule on ${perimeterId}.` });
+    return { ok: true, id: rule.id };
+  }
+
+  deleteVpcIngressRule(perimeterId, ruleId) {
+    const p = this.state.vpcPerimeters?.find(x => x.id === perimeterId);
+    if (!p) return { ok: false, error: 'Perimeter not found.' };
+    p.ingressPolicies = p.ingressPolicies.filter(r => r.id !== ruleId);
+    this.appendAudit({
+      severity: 'NOTICE',
+      methodName: 'google.identity.accesscontextmanager.v1.UpdateServicePerimeter',
+      resource: `accessPolicies/90123/servicePerimeters/${perimeterId}`,
+      summary: `Deleted ingress rule ${ruleId} from ${perimeterId}`
+    });
+    this.emit({ type: 'info', text: `Removed ingress rule from ${perimeterId}.` });
+    return { ok: true };
+  }
+
+  // --- Principal Access Boundary (PAB v3) ---
+  togglePabPolicy(policyId) {
+    const pol = this.state.pabPolicies?.find(p => p.id === policyId);
+    if (!pol) return { ok: false, error: 'PAB policy not found.' };
+    pol.enabled = !pol.enabled;
+    this.appendAudit({
+      severity: pol.enabled ? 'NOTICE' : 'WARNING',
+      methodName: 'google.iam.v3.PrincipalAccessBoundaryPolicies.UpdatePolicy',
+      resource: `organizations/${this.state.meta.orgId}`,
+      summary: `${pol.enabled ? 'Enabled' : 'Disabled'} PAB policy ${policyId}`
+    });
+    this.emit({ type: pol.enabled ? 'success' : 'warning', text: `${pol.enabled ? 'Enabled' : 'Disabled'} PAB policy ${policyId}.` });
+    return { ok: true };
+  }
+
+  upsertPabPolicy({ id, displayName, enabled = true, principalBindings, allowedResources, description = '' }) {
+    const cleanId = (id || '').trim().replace(/[^a-zA-Z0-9-]/g, '-');
+    if (!cleanId) return { ok: false, error: 'Policy ID is required.' };
+    if (!principalBindings?.length || !allowedResources?.length) {
+      return { ok: false, error: 'At least one principal binding and one allowed resource are required.' };
+    }
+    const existingIdx = this.state.pabPolicies.findIndex(p => p.id === cleanId);
+    const data = {
+      id: cleanId,
+      displayName: displayName || cleanId,
+      enabled: !!enabled,
+      principalBindings: principalBindings.map(p => engine.normalizePrincipal(p)),
+      allowedResources,
+      description
+    };
+    if (existingIdx >= 0) this.state.pabPolicies[existingIdx] = data;
+    else this.state.pabPolicies.push(data);
+    this.appendAudit({
+      severity: 'NOTICE',
+      methodName: 'google.iam.v3.PrincipalAccessBoundaryPolicies.UpsertPolicy',
+      resource: `organizations/${this.state.meta.orgId}`,
+      summary: `${existingIdx >= 0 ? 'Updated' : 'Created'} PAB policy ${cleanId} (${allowedResources.length} allowed resource(s))`,
+      request: data
+    });
+    this.emit({ type: 'success', text: `Saved PAB policy ${cleanId}.` });
+    return { ok: true };
+  }
+
+  // --- Workforce Identity Federation ---
+  updateWorkforceCondition(poolId, providerId, attributeCondition) {
+    const pool = this.state.workforcePools?.find(p => p.id === poolId);
+    const prov = pool?.providers?.find(pr => pr.id === providerId);
+    if (!prov) return { ok: false, error: 'Workforce provider not found.' };
+    prov.attributeCondition = (attributeCondition || '').trim();
+    this.appendAudit({
+      severity: 'NOTICE',
+      methodName: 'google.iam.admin.v1.WorkforcePoolProviders.UpdateProvider',
+      resource: `locations/global/workforcePools/${poolId}/providers/${providerId}`,
+      summary: `Updated SAML attributeCondition on ${providerId}`,
+      request: { attributeCondition: prov.attributeCondition }
+    });
+    this.emit({ type: 'success', text: `Updated attributeCondition on ${providerId}.` });
+    return { ok: true };
+  }
 }

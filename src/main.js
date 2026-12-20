@@ -128,6 +128,7 @@ function renderAll(state = store.state, toast = null) {
     case 'serviceAccounts': body = views.renderServiceAccountsView(state, ui); break;
     case 'roles': body = views.renderRolesView(state, ui); break;
     case 'orgPolicies': body = views.renderOrgPoliciesView(state); break;
+    case 'zeroTrust': body = views.renderZeroTrustView(state, ui); break;
     case 'troubleshooter': body = views.renderTroubleshooterView(state, ui); break;
     case 'analyzer': body = views.renderAnalyzerView(state, ui, posture); break;
     case 'pam': body = views.renderPamView(state); break;
@@ -716,7 +717,9 @@ document.addEventListener('click', e => {
       resourceId: document.getElementById('ts-resource').value,
       simTime: document.getElementById('ts-time').value.trim(),
       ip: document.getElementById('ts-ip').value.trim(),
-      resourceName: document.getElementById('ts-resname').value.trim()
+      resourceName: document.getElementById('ts-resname').value.trim(),
+      sourceProject: document.getElementById('ts-source-proj').value,
+      deviceTrusted: document.getElementById('ts-device-trusted').checked
     };
     ui.lastTrace = engine.evaluateAccess(store.state, ui.tsForm.principal, ui.tsForm.permission, ui.tsForm.resourceId, ui.tsForm);
     renderAll();
@@ -724,14 +727,109 @@ document.addEventListener('click', e => {
   }
   if (a === 'ts-preset') {
     if (el.dataset.preset === 'inc401') {
-      ui.tsForm = { principal: 'serviceAccount:sa-checkout-runtime@prod-payments-core.iam.gserviceaccount.com', permission: 'secretmanager.versions.access', resourceId: 'secrets/secret-stripe-live-key', simTime: store.state.meta.simTime, ip: '10.20.4.18', resourceName: '' };
+      ui.tsForm = { principal: 'serviceAccount:sa-checkout-runtime@prod-payments-core.iam.gserviceaccount.com', permission: 'secretmanager.versions.access', resourceId: 'secrets/secret-stripe-live-key', simTime: store.state.meta.simTime, ip: '10.20.4.18', resourceName: '', sourceProject: 'projects/prod-payments-core', deviceTrusted: false };
     } else if (el.dataset.preset === 'inc402') {
-      ui.tsForm = { principal: 'user:alice.chen@acme-global.internal', permission: 'storage.objects.delete', resourceId: 'buckets/acme-dev-artifacts', simTime: store.state.meta.simTime, ip: '10.20.3.11', resourceName: '' };
+      ui.tsForm = { principal: 'user:alice.chen@acme-global.internal', permission: 'storage.objects.delete', resourceId: 'buckets/acme-dev-artifacts', simTime: store.state.meta.simTime, ip: '10.20.3.11', resourceName: '', sourceProject: '', deviceTrusted: false };
+    } else if (el.dataset.preset === 'vpc411') {
+      ui.tsForm = { principal: 'serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com', permission: 'storage.objects.get', resourceId: 'buckets/acme-pci-settlements', simTime: store.state.meta.simTime, ip: '35.200.14.9', resourceName: '', sourceProject: 'projects/prod-analytics-lake', deviceTrusted: false };
+    } else if (el.dataset.preset === 'pab412') {
+      ui.tsForm = { principal: 'user:contractor.leo@partner-vendor.io', permission: 'storage.objects.get', resourceId: 'buckets/acme-pci-settlements', simTime: store.state.meta.simTime, ip: '10.20.1.10', resourceName: '', sourceProject: '', deviceTrusted: false };
     } else {
-      ui.tsForm = { principal: 'user:alice.chen@acme-global.internal', permission: 'compute.instances.start', resourceId: 'compute/vm-payment-gw-01', simTime: store.state.meta.simTime, ip: '203.0.113.55', resourceName: '' };
+      ui.tsForm = { principal: 'user:alice.chen@acme-global.internal', permission: 'compute.instances.start', resourceId: 'compute/vm-payment-gw-01', simTime: store.state.meta.simTime, ip: '203.0.113.55', resourceName: '', sourceProject: '', deviceTrusted: false };
     }
     ui.lastTrace = engine.evaluateAccess(store.state, ui.tsForm.principal, ui.tsForm.permission, ui.tsForm.resourceId, ui.tsForm);
     renderAll();
+    return;
+  }
+  if (a === 'zt-subtab') { ui.ztSubTab = el.dataset.val; renderAll(); return; }
+  if (a === 'toggle-perim-mode') { store.setPerimeterMode(el.dataset.perim, el.dataset.mode); return; }
+  if (a === 'delete-ingress-rule') { store.deleteVpcIngressRule(el.dataset.perim, el.dataset.rule); return; }
+  if (a === 'open-ingress-modal') {
+    const pid = el.dataset.perim;
+    openModal(
+      `Add VPC-SC Ingress Rule on ${pid}`,
+      `
+        <div class="form-group"><label>Rule Title</label><input class="input" id="ing-title" value="ETL Analytics Cross-Perimeter Read" /></div>
+        <div class="form-group"><label>From Identity</label><input class="input mono" id="ing-id" value="serviceAccount:sa-etl-pipeline@prod-analytics-lake.iam.gserviceaccount.com" /></div>
+        <div class="form-group">
+          <label>From Project</label>
+          <select class="select mono" id="ing-proj">
+            ${store.state.resources.filter(r => r.type === 'project').map(p => `<option value="${esc(p.id)}" ${p.id === 'projects/prod-analytics-lake' ? 'selected' : ''}>${esc(p.id)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-group"><label>Allowed Services (comma-separated)</label><input class="input mono" id="ing-svcs" value="storage.googleapis.com" /></div>
+      `,
+      `<button class="btn" data-action="close-modal">Cancel</button><button class="btn btn-primary" id="btn-save-ing">Save Ingress Rule</button>`
+    );
+    document.getElementById('btn-save-ing').addEventListener('click', () => {
+      const res = store.addVpcIngressRule(pid, {
+        title: document.getElementById('ing-title').value,
+        fromIdentity: document.getElementById('ing-id').value,
+        fromProject: document.getElementById('ing-proj').value,
+        services: document.getElementById('ing-svcs').value.split(',')
+      });
+      if (!res.ok) { showToast({ type: 'error', text: res.error }); return; }
+      closeModal();
+    });
+    return;
+  }
+  if (a === 'toggle-pab') { store.togglePabPolicy(el.dataset.pab); return; }
+  if (a === 'open-pab-modal') {
+    const projs = store.state.resources.filter(r => r.type === 'project' || r.type === 'folder');
+    openModal(
+      'Create Principal Access Boundary (PAB v3)',
+      `
+        <div class="form-group"><label>Policy ID</label><input class="input mono" id="pab-id" placeholder="pab-vendor-ceiling" /></div>
+        <div class="form-group"><label>Display Name</label><input class="input" id="pab-name" placeholder="Vendor Max Resource Scope" /></div>
+        <div class="form-group"><label>Bound Principals (comma-separated)</label><input class="input mono" id="pab-principals" placeholder="user:contractor.leo@partner-vendor.io" /></div>
+        <div class="form-group">
+          <label>Allowed Resources (ceiling)</label>
+          <div class="perm-grid" style="max-height:160px">
+            ${projs.map(p => `<label class="perm-item"><input type="checkbox" class="pab-res-cb" value="${esc(p.id)}" /><span class="mono">${esc(p.id)}</span></label>`).join('')}
+          </div>
+        </div>
+      `,
+      `<button class="btn" data-action="close-modal">Cancel</button><button class="btn btn-primary" id="btn-save-pab">Create PAB Policy</button>`
+    );
+    document.getElementById('btn-save-pab').addEventListener('click', () => {
+      const allowed = [...document.querySelectorAll('.pab-res-cb:checked')].map(c => c.value);
+      const res = store.upsertPabPolicy({
+        id: document.getElementById('pab-id').value,
+        displayName: document.getElementById('pab-name').value,
+        enabled: true,
+        principalBindings: document.getElementById('pab-principals').value.split(',').map(s => s.trim()).filter(Boolean),
+        allowedResources: allowed
+      });
+      if (!res.ok) { showToast({ type: 'error', text: res.error }); return; }
+      closeModal();
+    });
+    return;
+  }
+  if (a === 'edit-workforce-cond') {
+    const pool = store.state.workforcePools.find(p => p.id === el.dataset.pool);
+    const prov = pool?.providers?.find(p => p.id === el.dataset.provider);
+    if (!prov) return;
+    openModal(
+      `Edit SAML Condition — ${prov.id}`,
+      `
+        <div class="alert alert-info">Tip: Append <code>&amp;&amp; assertion.attributes.mfa_verified == 'true'</code> so non-MFA Okta logins are rejected.</div>
+        <div class="form-group"><label>Attribute Condition</label><textarea class="textarea mono" id="wf-cond">${esc(prov.attributeCondition)}</textarea></div>
+        <button type="button" class="btn btn-sm" id="btn-wf-mfa-preset">Apply MFA Hardening Preset</button>
+      `,
+      `<button class="btn" data-action="close-modal">Cancel</button><button class="btn btn-primary" id="btn-save-wf">Save Condition</button>`
+    );
+    document.getElementById('btn-wf-mfa-preset').addEventListener('click', () => {
+      document.getElementById('wf-cond').value = "(assertion.attributes.dept == 'Finance' || assertion.attributes.dept == 'Security') && assertion.attributes.mfa_verified == 'true'";
+    });
+    document.getElementById('btn-save-wf').addEventListener('click', () => {
+      store.updateWorkforceCondition(pool.id, prov.id, document.getElementById('wf-cond').value);
+      closeModal();
+    });
+    return;
+  }
+  if (a === 'bind-workforce-quick') {
+    const ps = `principalSet://iam.googleapis.com/locations/global/workforcePools/${el.dataset.pool}/group/finops-analysts`;
+    openGrantModal('projects/prod-analytics-lake', ps, 'roles/bigquery.dataViewer');
     return;
   }
   if (a === 'run-simulation') {
